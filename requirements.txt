@@ -1,0 +1,9 @@
+# Author: Jaco Smit & Google Gemini
+# Date: 2026-12-01
+# Optional runtime packages for Sonarr Companion (all core features work with Python 3 stdlib)
+
+# Stream-level resolution, HDR, codec, audio, and bitrate inspection (falls back to filename parser if absent)
+pymediainfo>=6.1.0
+
+# Safe Windows Recycle Bin quarantine (falls back to drive-local _SonarrCompanion_Quarantine if absent)
+send2trash>=1.8.3
