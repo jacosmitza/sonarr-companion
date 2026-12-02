@@ -1,0 +1,4114 @@
+# Author: Jaco Smit & Google Gemini
+# Date: 2026-12-01
+# Sonarr Companion - Local-First Multi-Drive TV Series Organiser for Sonarr v3/v4
+
+from __future__ import annotations
+
+import base64
+import concurrent.futures
+import contextlib
+import ctypes
+import ctypes.wintypes
+import datetime
+import html
+import http.cookiejar
+import http.server
+import importlib.util
+import json
+import logging
+import logging.handlers
+import os
+import pathlib
+import re
+import shutil
+import socketserver
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+import webbrowser
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+try:
+    from pymediainfo import MediaInfo  # type: ignore
+    HAS_PYMEDIAINFO = True
+except Exception:
+    MediaInfo = None  # type: ignore
+    HAS_PYMEDIAINFO = False
+
+try:
+    from send2trash import send2trash  # type: ignore
+    HAS_SEND2TRASH = True
+except Exception:
+    send2trash = None  # type: ignore
+    HAS_SEND2TRASH = False
+
+APP_NAME = "Sonarr Companion"
+APP_VERSION = "v1.0.0"
+BIND_HOST = "127.0.0.1"
+BIND_PORT = 8086
+IS_FROZEN = bool(getattr(sys, "frozen", False))
+BASE_DIR = pathlib.Path(sys.executable).resolve().parent if IS_FROZEN else pathlib.Path(__file__).resolve().parent
+RESOURCE_DIR = pathlib.Path(getattr(sys, "_MEIPASS", BASE_DIR)) if IS_FROZEN else BASE_DIR
+DB_PATH = BASE_DIR / "sonarr_companion.db"
+DASHBOARD_PATH = RESOURCE_DIR / "dashboard.html"
+LOG_PATH = BASE_DIR / "sonarr_companion.log"
+
+LOGGER = logging.getLogger("sonarr_companion")
+
+
+LOG_RETENTION_DAYS = 2
+
+
+def _prune_old_logs(max_age_days: int = LOG_RETENTION_DAYS) -> None:
+    cutoff = time.time() - (max_age_days * 86400)
+    try:
+        for p in BASE_DIR.glob("sonarr_companion.log*"):
+            try:
+                if p.is_file() and p.stat().st_mtime < cutoff:
+                    if p == LOG_PATH:
+                        p.write_text("", encoding="utf-8")
+                    else:
+                        p.unlink(missing_ok=True)
+            except OSError:
+                continue
+    except OSError:
+        pass
+
+
+def setup_logging() -> logging.Logger:
+    if LOGGER.handlers:
+        return LOGGER
+    _prune_old_logs(LOG_RETENTION_DAYS)
+    LOGGER.setLevel(logging.INFO)
+    fmt = logging.Formatter("%(asctime)s [%(levelname)s] [%(threadName)s] %(message)s", "%Y-%m-%d %H:%M:%S")
+    try:
+        fh = logging.handlers.RotatingFileHandler(
+            str(LOG_PATH), maxBytes=2 * 1024 * 1024, backupCount=3, encoding="utf-8"
+        )
+        fh.setFormatter(fmt)
+        LOGGER.addHandler(fh)
+    except OSError:
+        pass
+    sh = logging.StreamHandler(sys.stdout)
+    sh.setFormatter(fmt)
+    LOGGER.addHandler(sh)
+    return LOGGER
+
+
+def _log_uncaught_exception(exc_type, exc_value, exc_tb) -> None:
+    if issubclass(exc_type, KeyboardInterrupt):
+        sys.__excepthook__(exc_type, exc_value, exc_tb)
+        return
+    LOGGER.error("Uncaught exception:\n%s", "".join(traceback.format_exception(exc_type, exc_value, exc_tb)))
+
+
+def _log_thread_exception(args) -> None:
+    LOGGER.error(
+        "Uncaught thread exception in %s:\n%s",
+        getattr(args.thread, "name", "unknown"),
+        "".join(traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback)),
+    )
+
+VIDEO_EXTENSIONS = {".mkv", ".mp4", ".avi", ".m4v", ".mov", ".wmv", ".ts", ".m2ts"}
+SUBTITLE_EXTENSIONS = {".srt", ".ass", ".ssa", ".sub", ".idx", ".vtt"}
+CLUTTER_EXTENSIONS = {
+    ".nfo", ".txt", ".jpg", ".jpeg", ".png", ".gif", ".bmp", ".sfv",
+    ".srr", ".srs", ".nzb", ".url", ".htm", ".html", ".exe", ".bat", ".cmd",
+}
+SAMPLE_RE = re.compile(
+    r"(?:^|[\s._\-\[\(])(sample|trailer|featurette|behind[\s._\-]?the[\s._\-]?scenes|deleted[\s._\-]?scenes|extras?|bonus|teaser|promo)(?:$|[\s._\-\]\)])",
+    re.IGNORECASE,
+)
+
+COPY_CHUNK_BYTES = 4 * 1024 * 1024  # 4 MiB chunked cross-drive copy
+SONARR_WRITE_MIN_INTERVAL = 0.15  # ~150 ms write pacing
+RETRY_POLL_INTERVAL = 30.0
+RETRY_DUE_INTERVAL = 60.0
+DRIVE_PROBE_TIMEOUT = 1.5
+DRIVE_CACHE_TTL = 30.0
+MASKED_SECRET = "••••••••"
+
+DB_LOCK = threading.RLock()
+SONARR_WRITE_LOCK = threading.Lock()
+ACTIVE_TRANSFERS_LOCK = threading.Lock()
+JOB_LOCK = threading.RLock()
+DRIVE_CACHE_LOCK = threading.Lock()
+SCAN_STATE_LOCK = threading.RLock()
+
+_LAST_SONARR_WRITE_TS = 0.0
+_ACTIVE_TRANSFERS: Set[str] = set()
+_DRIVE_CACHE: Dict[str, Any] = {"ts": 0.0, "drives": []}
+_SHUTDOWN_EVENT = threading.Event()
+_HTTP_SERVER: Optional[socketserver.ThreadingMixIn] = None
+
+# In-memory live scan & Sonarr sync cache
+_SONARR_CACHE: Dict[str, Any] = {
+    "synced_at": None,
+    "status": None,
+    "root_folders": [],
+    "series": [],
+    "episodes_by_series": {},
+    "episode_files_by_series": {},
+    "naming": {},
+    "tags": [],
+    "quality_profiles": [],
+    "custom_filters": [],
+}
+
+_SCAN_RESULTS: Dict[str, Any] = {
+    "last_scan_at": None,
+    "duplicates": [],
+    "stranded": [],
+    "empty_folders": [],
+    "stale_season_folders": [],
+    "missing_roots": [],
+    "stats": {
+        "video_files_scanned": 0,
+        "duplicate_groups": 0,
+        "stranded_items": 0,
+        "empty_folders": 0,
+        "stale_season_folders": 0,
+    },
+}
+
+DEFAULT_CONFIG: Dict[str, Any] = {
+    "sonarr_url": "http://127.0.0.1:8989",
+    "sonarr_api_key": "",
+    "library_folders": [],
+    "intake_folders": [],
+    "ignored_folders": [],
+    "import_marked_folders": [],
+    "default_staging_folder": "",
+    "quarantine_mode": "recycle_bin",  # recycle_bin | folder
+    "min_episode_mb": 45,
+    "auto_register_unmapped": False,
+    "torrent_client": "none",  # none | qbittorrent | transmission | deluge
+    "torrent_url": "http://127.0.0.1:8080",
+    "torrent_username": "",
+    "torrent_password": "",
+    "series_groups_root_parent": "",
+    "skip_zero_kb_series": True,
+    "job_sort_order": "newest",  # newest | oldest
+    "job_auto_clear": False,
+    "defrag_schedule": "off",  # off | daily | weekly | biweekly | monthly
+    "defrag_contig_path": "",
+    "defrag_last_run": "",
+    "update_repo": "JacoSmitZA/sonarr-companion",
+}
+
+
+# ---------------------------------------------------------------------------
+# 64-bit Windows DPAPI Secret Encryption
+# ---------------------------------------------------------------------------
+
+class _DATA_BLOB(ctypes.Structure):
+    _fields_ = [
+        ("cbData", ctypes.wintypes.DWORD),
+        ("pbData", ctypes.POINTER(ctypes.c_ubyte)),
+    ]
+
+
+def _dpapi_available() -> bool:
+    return os.name == "nt" and hasattr(ctypes, "windll")
+
+
+def dpapi_encrypt(plaintext: str) -> str:
+    if not plaintext:
+        return ""
+    if plaintext.startswith("dpapi:"):
+        return plaintext
+    raw = plaintext.encode("utf-8")
+    if not _dpapi_available():
+        return "b64:" + base64.b64encode(raw).decode("ascii")
+    crypt32 = ctypes.windll.crypt32
+    kernel32 = ctypes.windll.kernel32
+    crypt32.CryptProtectData.argtypes = [
+        ctypes.POINTER(_DATA_BLOB),
+        ctypes.c_wchar_p,
+        ctypes.POINTER(_DATA_BLOB),
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.wintypes.DWORD,
+        ctypes.POINTER(_DATA_BLOB),
+    ]
+    crypt32.CryptProtectData.restype = ctypes.wintypes.BOOL
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+
+    buf = (ctypes.c_ubyte * len(raw)).from_buffer_copy(raw)
+    blob_in = _DATA_BLOB(len(raw), buf)
+    blob_out = _DATA_BLOB()
+    # CRYPTPROTECT_UI_FORBIDDEN = 0x01
+    ok = crypt32.CryptProtectData(
+        ctypes.byref(blob_in),
+        APP_NAME,
+        None,
+        None,
+        None,
+        0x01,
+        ctypes.byref(blob_out),
+    )
+    if not ok:
+        raise OSError("Windows DPAPI CryptProtectData failed.")
+    try:
+        out_bytes = ctypes.string_at(blob_out.pbData, blob_out.cbData)
+        return "dpapi:" + base64.b64encode(out_bytes).decode("ascii")
+    finally:
+        if blob_out.pbData:
+            kernel32.LocalFree(blob_out.pbData)
+
+
+def dpapi_decrypt(stored: str) -> str:
+    if not stored:
+        return ""
+    if stored.startswith("b64:"):
+        try:
+            return base64.b64decode(stored[4:].encode("ascii")).decode("utf-8")
+        except Exception:
+            return ""
+    if not stored.startswith("dpapi:"):
+        return stored
+    if not _dpapi_available():
+        return ""
+    raw = base64.b64decode(stored[6:].encode("ascii"))
+    crypt32 = ctypes.windll.crypt32
+    kernel32 = ctypes.windll.kernel32
+    crypt32.CryptUnprotectData.argtypes = [
+        ctypes.POINTER(_DATA_BLOB),
+        ctypes.POINTER(ctypes.c_wchar_p),
+        ctypes.POINTER(_DATA_BLOB),
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.wintypes.DWORD,
+        ctypes.POINTER(_DATA_BLOB),
+    ]
+    crypt32.CryptUnprotectData.restype = ctypes.wintypes.BOOL
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+
+    buf = (ctypes.c_ubyte * len(raw)).from_buffer_copy(raw)
+    blob_in = _DATA_BLOB(len(raw), buf)
+    blob_out = _DATA_BLOB()
+    ok = crypt32.CryptUnprotectData(
+        ctypes.byref(blob_in),
+        None,
+        None,
+        None,
+        None,
+        0x01,
+        ctypes.byref(blob_out),
+    )
+    if not ok:
+        return ""
+    try:
+        out_bytes = ctypes.string_at(blob_out.pbData, blob_out.cbData)
+        return out_bytes.decode("utf-8")
+    finally:
+        if blob_out.pbData:
+            kernel32.LocalFree(blob_out.pbData)
+
+
+# ---------------------------------------------------------------------------
+# Path, Transfer & Sample Guards
+# ---------------------------------------------------------------------------
+
+def norm_path(p: str) -> str:
+    if not p:
+        return ""
+    cleaned = os.path.normpath(p.strip())
+    if len(cleaned) == 2 and cleaned[1] == ":":
+        cleaned += os.sep
+    return cleaned
+
+
+def norm_key(p: str) -> str:
+    return norm_path(p).lower().rstrip("\\/")
+
+
+def drive_root(p: str) -> str:
+    drive, _ = os.path.splitdrive(norm_path(p))
+    if drive:
+        return drive.upper() + "\\"
+    return ""
+
+
+def same_drive(p1: str, p2: str) -> bool:
+    d1 = os.path.splitdrive(norm_path(p1))[0].lower()
+    d2 = os.path.splitdrive(norm_path(p2))[0].lower()
+    return bool(d1) and d1 == d2
+
+
+@contextlib.contextmanager
+def track_active_transfer(paths: List[str]):
+    keys = [norm_key(p) for p in paths if p]
+    with ACTIVE_TRANSFERS_LOCK:
+        for k in keys:
+            _ACTIVE_TRANSFERS.add(k)
+    try:
+        yield
+    finally:
+        with ACTIVE_TRANSFERS_LOCK:
+            for k in keys:
+                _ACTIVE_TRANSFERS.discard(k)
+
+
+def is_active_transfer(path: str) -> bool:
+    if not path:
+        return False
+    if path.lower().endswith(".sc_tmp"):
+        return True
+    key = norm_key(path)
+    with ACTIVE_TRANSFERS_LOCK:
+        return key in _ACTIVE_TRANSFERS
+
+
+def is_sample_video_file(path: str, size_bytes: Optional[int] = None) -> bool:
+    p = pathlib.Path(path)
+    name_no_ext = p.stem
+    parent_name = p.parent.name
+    if SAMPLE_RE.search(name_no_ext) or SAMPLE_RE.search(parent_name):
+        if size_bytes is None:
+            try:
+                size_bytes = p.stat().st_size
+            except OSError:
+                size_bytes = 0
+        # Small sample/trailer (< 180 MB) or explicitly in a Samples/Extras directory
+        if size_bytes < 180 * 1024 * 1024 or parent_name.lower() in {"sample", "samples", "extras", "featurettes", "trailers"}:
+            return True
+    return False
+
+
+def is_file_locked(path: str) -> bool:
+    if not os.path.exists(path):
+        return False
+    if is_active_transfer(path):
+        return True
+    try:
+        with open(path, "r+b"):
+            pass
+    except PermissionError:
+        return True
+    except OSError:
+        return True
+    if os.name == "nt":
+        # Non-destructive rename self-check detects shared read locks held by torrent clients
+        try:
+            os.rename(path, path)
+        except OSError:
+            return True
+    return False
+
+
+def sanitise_filename(name: str) -> str:
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "", name)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")
+    return cleaned or "Untitled"
+
+
+def utc_now_iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# ---------------------------------------------------------------------------
+# Embedded WAL-Mode SQLite Database
+# ---------------------------------------------------------------------------
+
+def _get_conn() -> sqlite3.Connection:
+    conn = sqlite3.connect(str(DB_PATH), timeout=30.0, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
+    conn.execute("PRAGMA foreign_keys=ON;")
+    return conn
+
+
+def init_db() -> None:
+    with DB_LOCK:
+        conn = _get_conn()
+        try:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS kv_config (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS series_groups (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    group_type TEXT NOT NULL,
+                    match_value TEXT NOT NULL DEFAULT '',
+                    target_root TEXT NOT NULL DEFAULT '',
+                    series_ids TEXT NOT NULL DEFAULT '[]',
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS series_group_ignores (
+                    series_id INTEGER PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    path TEXT NOT NULL DEFAULT '',
+                    reason TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS routing_rules (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    priority INTEGER NOT NULL,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    criteria_json TEXT NOT NULL DEFAULT '{}',
+                    target_root TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS routing_ignores (
+                    series_id INTEGER PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    path TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS retry_move_queue (
+                    id TEXT PRIMARY KEY,
+                    job_type TEXT NOT NULL,
+                    label TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    reason TEXT NOT NULL DEFAULT '',
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    next_retry_at REAL NOT NULL,
+                    created_at TEXT NOT NULL,
+                    last_error TEXT NOT NULL DEFAULT ''
+                );
+                CREATE TABLE IF NOT EXISTS job_history (
+                    id TEXT PRIMARY KEY,
+                    job_type TEXT NOT NULL,
+                    label TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    progress REAL NOT NULL DEFAULT 0,
+                    message TEXT NOT NULL DEFAULT '',
+                    details_json TEXT NOT NULL DEFAULT '{}',
+                    created_at REAL NOT NULL,
+                    finished_at REAL
+                );
+                CREATE TABLE IF NOT EXISTS missing_folder_ignores (
+                    path_key TEXT PRIMARY KEY,
+                    original_path TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS quarantine_log (
+                    id TEXT PRIMARY KEY,
+                    original_path TEXT NOT NULL,
+                    quarantine_path TEXT NOT NULL,
+                    size_bytes INTEGER NOT NULL DEFAULT 0,
+                    reason TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+                """
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def load_config(include_secrets: bool = False) -> Dict[str, Any]:
+    cfg = dict(DEFAULT_CONFIG)
+    with DB_LOCK:
+        conn = _get_conn()
+        try:
+            rows = conn.execute("SELECT key, value FROM kv_config").fetchall()
+            for r in rows:
+                try:
+                    cfg[r["key"]] = json.loads(r["value"])
+                except Exception:
+                    cfg[r["key"]] = r["value"]
+        finally:
+            conn.close()
+
+    if include_secrets:
+        cfg["sonarr_api_key"] = dpapi_decrypt(str(cfg.get("sonarr_api_key") or ""))
+        cfg["torrent_password"] = dpapi_decrypt(str(cfg.get("torrent_password") or ""))
+    else:
+        cfg["sonarr_api_key_set"] = bool(cfg.get("sonarr_api_key"))
+        cfg["torrent_password_set"] = bool(cfg.get("torrent_password"))
+        cfg["sonarr_api_key"] = MASKED_SECRET if cfg["sonarr_api_key_set"] else ""
+        cfg["torrent_password"] = MASKED_SECRET if cfg["torrent_password_set"] else ""
+    return cfg
+
+
+def save_config(incoming: Dict[str, Any]) -> Dict[str, Any]:
+    """Defensive config merge preserving existing settings and DPAPI secrets."""
+    with DB_LOCK:
+        current_raw = dict(DEFAULT_CONFIG)
+        conn = _get_conn()
+        try:
+            for r in conn.execute("SELECT key, value FROM kv_config").fetchall():
+                try:
+                    current_raw[r["key"]] = json.loads(r["value"])
+                except Exception:
+                    current_raw[r["key"]] = r["value"]
+
+            merged_cfg = dict(current_raw)
+            for k, v in incoming.items():
+                if k in {"sonarr_api_key_set", "torrent_password_set", "clear_sonarr_api_key", "clear_torrent_password"}:
+                    continue
+                if k == "sonarr_api_key":
+                    if incoming.get("clear_sonarr_api_key"):
+                        merged_cfg[k] = ""
+                    elif isinstance(v, str) and v and v != MASKED_SECRET:
+                        merged_cfg[k] = dpapi_encrypt(v.strip())
+                    continue
+                if k == "torrent_password":
+                    if incoming.get("clear_torrent_password"):
+                        merged_cfg[k] = ""
+                    elif isinstance(v, str) and v and v != MASKED_SECRET:
+                        merged_cfg[k] = dpapi_encrypt(v)
+                    continue
+                if k in {"library_folders", "intake_folders", "ignored_folders", "import_marked_folders"} and isinstance(v, list):
+                    deduped: List[str] = []
+                    seen: Set[str] = set()
+                    for item in v:
+                        if isinstance(item, str) and item.strip():
+                            np = norm_path(item)
+                            nk = norm_key(np)
+                            if nk not in seen:
+                                seen.add(nk)
+                                deduped.append(np)
+                    merged_cfg[k] = deduped
+                    continue
+                if k in {"default_staging_folder", "series_groups_root_parent", "defrag_contig_path"} and isinstance(v, str):
+                    merged_cfg[k] = norm_path(v) if v.strip() else ""
+                    continue
+                merged_cfg[k] = v
+
+            if incoming.get("clear_sonarr_api_key"):
+                merged_cfg["sonarr_api_key"] = ""
+            if incoming.get("clear_torrent_password"):
+                merged_cfg["torrent_password"] = ""
+
+            for k, v in merged_cfg.items():
+                conn.execute(
+                    "INSERT INTO kv_config(key, value) VALUES(?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (k, json.dumps(v)),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+    return load_config(include_secrets=False)
+
+
+# ---------------------------------------------------------------------------
+# Job Queue Manager
+# ---------------------------------------------------------------------------
+
+def create_job(job_type: str, label: str, details: Optional[Dict[str, Any]] = None) -> str:
+    job_id = uuid.uuid4().hex[:12]
+    now = time.time()
+    with DB_LOCK:
+        conn = _get_conn()
+        try:
+            conn.execute(
+                "INSERT INTO job_history(id, job_type, label, status, progress, message, details_json, created_at, finished_at) "
+                "VALUES(?, ?, ?, 'queued', 0, 'Queued', ?, ?, NULL)",
+                (job_id, job_type, label, json.dumps(details or {}), now),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    return job_id
+
+
+def update_job(
+    job_id: str,
+    status: Optional[str] = None,
+    progress: Optional[float] = None,
+    message: Optional[str] = None,
+    details: Optional[Dict[str, Any]] = None,
+) -> None:
+    fields: List[str] = []
+    params: List[Any] = []
+    if status is not None:
+        fields.append("status=?")
+        params.append(status)
+        if status in {"completed", "failed", "deferred", "cancelled"}:
+            fields.append("finished_at=?")
+            params.append(time.time())
+    if progress is not None:
+        fields.append("progress=?")
+        params.append(max(0.0, min(100.0, float(progress))))
+    if message is not None:
+        fields.append("message=?")
+        params.append(str(message))
+    if details is not None:
+        fields.append("details_json=?")
+        params.append(json.dumps(details))
+    if not fields:
+        return
+    params.append(job_id)
+    with DB_LOCK:
+        conn = _get_conn()
+        try:
+            conn.execute(f"UPDATE job_history SET {', '.join(fields)} WHERE id=?", params)
+            conn.commit()
+            if status == "completed":
+                cfg = load_config(include_secrets=False)
+                if cfg.get("job_auto_clear"):
+                    conn.execute("DELETE FROM job_history WHERE status='completed'")
+                    conn.commit()
+        finally:
+            conn.close()
+
+
+def list_jobs() -> List[Dict[str, Any]]:
+    cfg = load_config(include_secrets=False)
+    order = "ASC" if cfg.get("job_sort_order") == "oldest" else "DESC"
+    with DB_LOCK:
+        conn = _get_conn()
+        try:
+            if cfg.get("job_auto_clear"):
+                conn.execute("DELETE FROM job_history WHERE status='completed'")
+                conn.commit()
+            rows = conn.execute(
+                f"SELECT * FROM job_history ORDER BY created_at {order} LIMIT 200"
+            ).fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                try:
+                    d["details"] = json.loads(d.pop("details_json") or "{}")
+                except Exception:
+                    d["details"] = {}
+                out.append(d)
+            return out
+        finally:
+            conn.close()
+
+
+def clear_completed_jobs() -> int:
+    with DB_LOCK:
+        conn = _get_conn()
+        try:
+            cur = conn.execute("DELETE FROM job_history WHERE status IN ('completed', 'cancelled', 'deferred')")
+            conn.commit()
+            return cur.rowcount
+        finally:
+            conn.close()
+
+
+def active_jobs_count() -> int:
+    with DB_LOCK:
+        conn = _get_conn()
+        try:
+            row = conn.execute(
+                "SELECT COUNT(*) AS c FROM job_history WHERE status IN ('queued', 'running')"
+            ).fetchone()
+            return int(row["c"]) if row else 0
+        finally:
+            conn.close()
+
+
+# FIFO background executor & job cancellation tracking
+_JOB_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="sc_job")
+_JOB_CANCEL_EVENTS: Dict[str, threading.Event] = {}
+_JOB_FUTURES: Dict[str, concurrent.futures.Future] = {}
+_JOB_SUBPROCESSES: Dict[str, subprocess.Popen] = {}
+
+
+class JobCancelledError(RuntimeError):
+    pass
+
+
+def is_job_cancelled(job_id: Optional[str]) -> bool:
+    if not job_id:
+        return False
+    with JOB_LOCK:
+        ev = _JOB_CANCEL_EVENTS.get(job_id)
+    return bool(ev and ev.is_set())
+
+
+def check_job_cancelled(job_id: Optional[str]) -> None:
+    if is_job_cancelled(job_id):
+        raise JobCancelledError("Cancelled by user.")
+
+
+def _register_job_subprocess(job_id: str, proc: Optional[subprocess.Popen]) -> None:
+    with JOB_LOCK:
+        if proc is None:
+            _JOB_SUBPROCESSES.pop(job_id, None)
+        else:
+            _JOB_SUBPROCESSES[job_id] = proc
+
+
+def cancel_job(job_id: str) -> Dict[str, Any]:
+    with JOB_LOCK:
+        ev = _JOB_CANCEL_EVENTS.get(job_id)
+        if ev is not None:
+            ev.set()
+        fut = _JOB_FUTURES.get(job_id)
+        proc = _JOB_SUBPROCESSES.get(job_id)
+
+    cancelled_queued = False
+    if fut is not None and fut.cancel():
+        cancelled_queued = True
+        update_job(job_id, status="cancelled", progress=100, message="Cancelled while queued.")
+        with JOB_LOCK:
+            _JOB_CANCEL_EVENTS.pop(job_id, None)
+            _JOB_FUTURES.pop(job_id, None)
+        return {"id": job_id, "cancelled": True, "state": "cancelled_queued"}
+
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+
+    if ev is not None:
+        update_job(job_id, message="Cancelling...")
+        return {"id": job_id, "cancelled": True, "state": "cancelling"}
+
+    # Fallback: if job is stuck in queued state in DB without a live future
+    with DB_LOCK:
+        conn = _get_conn()
+        try:
+            cur = conn.execute(
+                "UPDATE job_history SET status='cancelled', progress=100, message='Cancelled by user.', finished_at=? "
+                "WHERE id=? AND status IN ('queued', 'running')",
+                (time.time(), job_id),
+            )
+            conn.commit()
+            return {"id": job_id, "cancelled": cur.rowcount > 0, "state": "cancelled"}
+        finally:
+            conn.close()
+
+
+def cancel_all_active_jobs() -> Dict[str, Any]:
+    with DB_LOCK:
+        conn = _get_conn()
+        try:
+            rows = conn.execute("SELECT id FROM job_history WHERE status IN ('queued', 'running')").fetchall()
+            ids = [r["id"] for r in rows]
+        finally:
+            conn.close()
+    cancelled = 0
+    for jid in ids:
+        if cancel_job(jid).get("cancelled"):
+            cancelled += 1
+    return {"cancelled_count": cancelled}
+
+
+def submit_job(job_type: str, label: str, fn, details: Optional[Dict[str, Any]] = None) -> str:
+    job_id = create_job(job_type, label, details)
+    ev = threading.Event()
+    with JOB_LOCK:
+        _JOB_CANCEL_EVENTS[job_id] = ev
+
+    def _runner():
+        if ev.is_set():
+            update_job(job_id, status="cancelled", progress=100, message="Cancelled while queued.")
+            with JOB_LOCK:
+                _JOB_CANCEL_EVENTS.pop(job_id, None)
+                _JOB_FUTURES.pop(job_id, None)
+            return
+        update_job(job_id, status="running", progress=1, message="Starting...")
+        try:
+            result = fn(job_id)
+            if ev.is_set():
+                raise JobCancelledError("Cancelled by user.")
+            if isinstance(result, dict) and result.get("deferred"):
+                update_job(
+                    job_id,
+                    status="deferred",
+                    progress=100,
+                    message=result.get("message", "Deferred to retry schedule"),
+                    details=result,
+                )
+            else:
+                msg = result.get("message", "Completed") if isinstance(result, dict) else "Completed"
+                update_job(
+                    job_id,
+                    status="completed",
+                    progress=100,
+                    message=msg,
+                    details=result if isinstance(result, dict) else {},
+                )
+        except JobCancelledError:
+            LOGGER.info("Job %s (%s) cancelled by user.", job_id, label)
+            update_job(job_id, status="cancelled", progress=100, message="Cancelled by user.")
+        except Exception as exc:
+            LOGGER.error("Job %s (%s) failed: %s\n%s", job_id, label, exc, traceback.format_exc())
+            update_job(job_id, status="failed", progress=100, message=str(exc))
+        finally:
+            with JOB_LOCK:
+                _JOB_CANCEL_EVENTS.pop(job_id, None)
+                _JOB_FUTURES.pop(job_id, None)
+                _JOB_SUBPROCESSES.pop(job_id, None)
+
+    fut = _JOB_EXECUTOR.submit(_runner)
+    with JOB_LOCK:
+        _JOB_FUTURES[job_id] = fut
+    return job_id
+
+
+# ---------------------------------------------------------------------------
+# Module 1: Sonarr v3/v4 API Client & Naming Sync
+# ---------------------------------------------------------------------------
+
+class SonarrAPIError(RuntimeError):
+    pass
+
+
+def sonarr_request(
+    endpoint: str,
+    method: str = "GET",
+    payload: Optional[Any] = None,
+    timeout: float = 25.0,
+    cfg_override: Optional[Dict[str, Any]] = None,
+) -> Any:
+    global _LAST_SONARR_WRITE_TS
+    cfg = cfg_override if cfg_override is not None else load_config(include_secrets=True)
+    base_url = str(cfg.get("sonarr_url") or "").strip().rstrip("/")
+    api_key = str(cfg.get("sonarr_api_key") or "").strip()
+    if not base_url:
+        raise SonarrAPIError("Sonarr URL is not configured.")
+    if not api_key:
+        raise SonarrAPIError("Sonarr API key is not configured.")
+
+    url = f"{base_url}{endpoint if endpoint.startswith('/') else '/' + endpoint}"
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {
+        "X-Api-Key": api_key,
+        "Accept": "application/json",
+        "User-Agent": f"{APP_NAME}/{APP_VERSION}",
+    }
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+
+    is_write = method.upper() in {"POST", "PUT", "DELETE", "PATCH"}
+    max_attempts = 4 if is_write else 2
+
+    def _do_call() -> Any:
+        nonlocal url
+        last_err: Optional[Exception] = None
+        for attempt in range(max_attempts):
+            try:
+                req = urllib.request.Request(url, data=data, headers=headers, method=method.upper())
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    raw = resp.read()
+                    if not raw:
+                        return {}
+                    return json.loads(raw.decode("utf-8", errors="replace"))
+            except urllib.error.HTTPError as exc:
+                body = ""
+                try:
+                    body = exc.read().decode("utf-8", errors="replace")[:400]
+                except Exception:
+                    pass
+                if exc.code in {429, 500, 502, 503, 504} and attempt < max_attempts - 1:
+                    time.sleep(0.35 * (2 ** attempt))
+                    last_err = SonarrAPIError(f"Sonarr HTTP {exc.code}: {body}")
+                    continue
+                raise SonarrAPIError(f"Sonarr HTTP {exc.code} on {endpoint}: {body}") from exc
+            except urllib.error.URLError as exc:
+                if attempt < max_attempts - 1:
+                    time.sleep(0.3 * (2 ** attempt))
+                    last_err = SonarrAPIError(f"Cannot reach Sonarr at {base_url}: {exc.reason}")
+                    continue
+                raise SonarrAPIError(f"Cannot reach Sonarr at {base_url}: {exc.reason}") from exc
+        if last_err:
+            raise last_err
+        return {}
+
+    if is_write:
+        with SONARR_WRITE_LOCK:
+            elapsed = time.monotonic() - _LAST_SONARR_WRITE_TS
+            if elapsed < SONARR_WRITE_MIN_INTERVAL:
+                time.sleep(SONARR_WRITE_MIN_INTERVAL - elapsed)
+            try:
+                return _do_call()
+            finally:
+                _LAST_SONARR_WRITE_TS = time.monotonic()
+    return _do_call()
+
+
+def sync_sonarr_state(auto_merge_roots: bool = True) -> Dict[str, Any]:
+    status = sonarr_request("/api/v3/system/status")
+    roots = sonarr_request("/api/v3/rootfolder") or []
+    series_list = sonarr_request("/api/v3/series") or []
+    naming = sonarr_request("/api/v3/config/naming") or {}
+    tags = sonarr_request("/api/v3/tag") or []
+    quality_profiles = sonarr_request("/api/v3/qualityprofile") or []
+    try:
+        custom_filters = sonarr_request("/api/v3/customfilter") or []
+    except Exception:
+        custom_filters = []
+
+    _SONARR_CACHE["synced_at"] = utc_now_iso()
+    _SONARR_CACHE["status"] = status
+    _SONARR_CACHE["root_folders"] = roots
+    _SONARR_CACHE["series"] = series_list
+    _SONARR_CACHE["naming"] = naming
+    _SONARR_CACHE["tags"] = tags
+    _SONARR_CACHE["quality_profiles"] = quality_profiles
+    _SONARR_CACHE["custom_filters"] = custom_filters
+
+    if auto_merge_roots:
+        cfg = load_config(include_secrets=False)
+        lib = list(cfg.get("library_folders") or [])
+        import_marked = {norm_key(p) for p in (cfg.get("import_marked_folders") or [])}
+        intake_keys = {norm_key(p) for p in (cfg.get("intake_folders") or [])}
+        lib_keys = {norm_key(p) for p in lib}
+        changed = False
+        for rf in roots:
+            p = norm_path(str(rf.get("path") or ""))
+            pk = norm_key(p)
+            if p and pk not in lib_keys and pk not in import_marked and pk not in intake_keys:
+                lib.append(p)
+                lib_keys.add(pk)
+                changed = True
+        if changed:
+            save_config({"library_folders": lib})
+
+    return {
+        "synced_at": _SONARR_CACHE["synced_at"],
+        "version": status.get("version", ""),
+        "app_name": status.get("appName", "Sonarr"),
+        "root_folder_count": len(roots),
+        "series_count": len(series_list),
+        "tag_count": len(tags),
+        "custom_filter_count": len(custom_filters),
+        "naming": {
+            "renameEpisodes": naming.get("renameEpisodes", True),
+            "standardEpisodeFormat": naming.get("standardEpisodeFormat", ""),
+            "dailyEpisodeFormat": naming.get("dailyEpisodeFormat", ""),
+            "animeEpisodeFormat": naming.get("animeEpisodeFormat", ""),
+            "seasonFolderFormat": naming.get("seasonFolderFormat", "Season {season:00}"),
+        },
+    }
+
+
+def get_series_episodes(series_id: int) -> List[Dict[str, Any]]:
+    cached = _SONARR_CACHE["episodes_by_series"].get(series_id)
+    if cached is not None:
+        return cached
+    try:
+        eps = sonarr_request(f"/api/v3/episode?seriesId={series_id}") or []
+        _SONARR_CACHE["episodes_by_series"][series_id] = eps
+        return eps
+    except Exception:
+        return []
+
+
+def trigger_sonarr_rescan(series_id: int) -> None:
+    try:
+        sonarr_request("/api/v3/command", method="POST", payload={"name": "RescanSeries", "seriesId": int(series_id)})
+    except Exception:
+        pass
+
+
+def format_sonarr_episode_name(
+    series_obj: Optional[Dict[str, Any]],
+    ep_info: Dict[str, Any],
+    quality_label: str,
+    ext: str,
+    episode_title: str = "",
+) -> str:
+    naming = _SONARR_CACHE.get("naming") or {}
+    title = (series_obj or {}).get("title") or ep_info.get("series_title") or "Unknown Series"
+    year = (series_obj or {}).get("year") or ep_info.get("year") or ""
+    series_type = ((series_obj or {}).get("seriesType") or ep_info.get("series_type") or "standard").lower()
+
+    if ep_info.get("air_date"):
+        base = f"{title} - {ep_info['air_date']}"
+    elif ep_info.get("season") is not None and ep_info.get("episodes"):
+        eps = ep_info["episodes"]
+        ep_part = "".join(f"E{int(e):02d}" for e in eps)
+        base = f"{title} - S{int(ep_info['season']):02d}{ep_part}"
+    elif ep_info.get("absolute") is not None:
+        base = f"{title} - {int(ep_info['absolute']):03d}"
+    else:
+        base = f"{title} - {ep_info.get('key', 'Episode')}"
+
+    if episode_title:
+        base += f" - {episode_title}"
+    if quality_label and naming.get("renameEpisodes", True):
+        base += f" [{quality_label}]"
+    if year and f"({year})" not in base and "{Series TitleYear}" in str(naming.get("standardEpisodeFormat", "")):
+        base = base.replace(title, f"{title} ({year})", 1)
+
+    return sanitise_filename(base) + ext.lower()
+
+
+def format_season_folder(season_num: Optional[int]) -> str:
+    naming = _SONARR_CACHE.get("naming") or {}
+    fmt = str(naming.get("seasonFolderFormat") or "Season {season:00}")
+    if season_num is None:
+        return "Season 01"
+    if season_num == 0:
+        return "Specials"
+    if "{season:00}" in fmt:
+        return sanitise_filename(fmt.replace("{season:00}", f"{int(season_num):02d}"))
+    if "{season}" in fmt:
+        return sanitise_filename(fmt.replace("{season}", str(int(season_num))))
+    return f"Season {int(season_num):02d}"
+
+
+# ---------------------------------------------------------------------------
+# Episode Parsing, MediaInfo & Quality Scoring
+# ---------------------------------------------------------------------------
+
+RE_SXXEXX = re.compile(
+    r"[Ss](\d{1,2})[Ee](\d{1,3})(?:(?:[-–]?[Ee](\d{1,3}))+)?",
+    re.IGNORECASE,
+)
+RE_SXXEXX_ALL_EPS = re.compile(r"[Ee](\d{1,3})")
+RE_NXNN = re.compile(r"(?:^|[\s._\-])(\d{1,2})x(\d{1,3})(?:$|[\s._\-])", re.IGNORECASE)
+RE_DAILY = re.compile(r"(?:^|[\s._\-])((?:19|20)\d{2})[\.\-_](\d{2})[\.\-_](\d{2})(?:$|[\s._\-])")
+RE_ANIME_ABS = re.compile(r"(?:[\s._\-]+(?:EP?|#)?|\-\s+)(\d{2,4})(?:v\d)?(?:[\s._\-\[\(]|$)", re.IGNORECASE)
+RE_YEAR = re.compile(r"\b((?:19|20)\d{2})\b")
+RE_RES = re.compile(r"\b(2160p|4k|uhd|1080p|720p|576p|480p)\b", re.IGNORECASE)
+RE_HDR = re.compile(r"\b(dolby[\s._\-]?vision|dovi|dv|hdr10\+|hdr10|hdr|hlg)\b", re.IGNORECASE)
+RE_CODEC = re.compile(r"\b(av1|hevc|x265|h[\.\s]?265|x264|h[\.\s]?264|avc|vc-?1|xvid|divx)\b", re.IGNORECASE)
+RE_AUDIO = re.compile(r"\b(atmos|truehd|dts-?hd[\s._\-]?ma|dts-?x|dts|ddp|dd\+|eac3|e-ac-3|ac3|aac|flac|opus|7\.1|5\.1|2\.0)\b", re.IGNORECASE)
+RE_SOURCE = re.compile(r"\b(remux|blu-?ray|bdrip|web-?dl|webrip|hdtv|dvdrip|pdtv|sdtv)\b", re.IGNORECASE)
+RE_GROUP = re.compile(r"-([A-Za-z0-9]{2,20})(?:\[[^\]]+\])?$")
+
+
+def normalise_title(t: str) -> str:
+    t = re.sub(r"\(\d{4}\)", "", t)
+    t = re.sub(r"[^a-z0-9]+", " ", t.lower()).strip()
+    return t
+
+
+def parse_episode_metadata(file_path: str) -> Dict[str, Any]:
+    p = pathlib.Path(file_path)
+    stem = p.stem
+    parent = p.parent.name
+    grandparent = p.parent.parent.name if p.parent.parent else ""
+
+    season: Optional[int] = None
+    episodes: List[int] = []
+    air_date: Optional[str] = None
+    absolute: Optional[int] = None
+    series_type = "standard"
+    title_raw = stem
+
+    m = RE_SXXEXX.search(stem)
+    if m:
+        season = int(m.group(1))
+        ep_slice = m.group(0)
+        ep_nums = [int(x) for x in RE_SXXEXX_ALL_EPS.findall(ep_slice)]
+        if "-" in ep_slice and len(ep_nums) == 2 and ep_nums[1] > ep_nums[0] and (ep_nums[1] - ep_nums[0]) <= 12:
+            episodes = list(range(ep_nums[0], ep_nums[1] + 1))
+        else:
+            episodes = sorted(set(ep_nums))
+        title_raw = stem[: m.start()]
+    else:
+        m2 = RE_NXNN.search(stem)
+        if m2:
+            season = int(m2.group(1))
+            episodes = [int(m2.group(2))]
+            title_raw = stem[: m2.start()]
+        else:
+            md = RE_DAILY.search(stem)
+            if md:
+                air_date = f"{md.group(1)}-{md.group(2)}-{md.group(3)}"
+                series_type = "daily"
+                title_raw = stem[: md.start()]
+            else:
+                ma = RE_ANIME_ABS.search(stem)
+                if ma:
+                    num = int(ma.group(1))
+                    if not (1950 <= num <= 2035):
+                        absolute = num
+                        series_type = "anime"
+                        title_raw = stem[: ma.start()]
+
+    cleaned_title = re.sub(r"[\._]+", " ", title_raw).strip(" -_")
+    if len(cleaned_title) < 2:
+        if re.match(r"^(season\s*\d+|specials|s\d{1,2})$", parent, re.IGNORECASE) and grandparent:
+            cleaned_title = grandparent
+        else:
+            cleaned_title = parent
+
+    ym = RE_YEAR.search(cleaned_title) or RE_YEAR.search(parent) or RE_YEAR.search(grandparent)
+    year = int(ym.group(1)) if ym else None
+
+    if air_date:
+        ep_key = f"D:{air_date}"
+    elif season is not None and episodes:
+        ep_key = f"S{season:02d}" + "".join(f"E{e:02d}" for e in episodes)
+    elif absolute is not None:
+        ep_key = f"A:{absolute:03d}"
+    else:
+        ep_key = f"F:{normalise_title(stem)}"
+
+    return {
+        "series_title": cleaned_title,
+        "series_title_norm": normalise_title(cleaned_title),
+        "year": year,
+        "season": season,
+        "episodes": episodes,
+        "air_date": air_date,
+        "absolute": absolute,
+        "series_type": series_type,
+        "key": ep_key,
+    }
+
+
+def match_sonarr_series(file_path: str, ep_meta: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    series_list = _SONARR_CACHE.get("series") or []
+    if not series_list:
+        return None
+    fp_key = norm_key(file_path)
+    # 1. Exact path prefix match (strongest signal)
+    for s in series_list:
+        sp = norm_key(str(s.get("path") or ""))
+        if sp and (fp_key == sp or fp_key.startswith(sp + "\\") or fp_key.startswith(sp + "/")):
+            return s
+    # 2. Clean normalised title match
+    target_norm = ep_meta.get("series_title_norm") or ""
+    if not target_norm:
+        return None
+    candidates = []
+    for s in series_list:
+        sn = normalise_title(str(s.get("title") or ""))
+        if sn == target_norm:
+            candidates.append(s)
+        else:
+            for alt in (s.get("alternateTitles") or []):
+                if normalise_title(str(alt.get("title") or "")) == target_norm:
+                    candidates.append(s)
+                    break
+    if len(candidates) == 1:
+        return candidates[0]
+    if len(candidates) > 1 and ep_meta.get("year"):
+        for c in candidates:
+            if c.get("year") == ep_meta["year"]:
+                return c
+    return candidates[0] if candidates else None
+
+
+def inspect_video_quality(file_path: str) -> Dict[str, Any]:
+    p = pathlib.Path(file_path)
+    try:
+        size_bytes = p.stat().st_size
+    except OSError:
+        size_bytes = 0
+    stem = p.stem
+
+    resolution = ""
+    height = 0
+    codec = ""
+    hdr = ""
+    audio = ""
+    channels = 0
+    bitrate_kbps = 0
+    source = ""
+    release_group = ""
+    used_mediainfo = False
+
+    if HAS_PYMEDIAINFO and size_bytes > 0:
+        try:
+            mi = MediaInfo.parse(str(p))
+            used_mediainfo = True
+            for track in mi.tracks:
+                if track.track_type == "General":
+                    if track.overall_bit_rate:
+                        bitrate_kbps = int(float(track.overall_bit_rate) / 1000)
+                elif track.track_type == "Video" and not codec:
+                    height = int(track.height or 0)
+                    fmt = str(track.format or "").upper()
+                    if "HEVC" in fmt or "265" in fmt:
+                        codec = "HEVC"
+                    elif "AV1" in fmt:
+                        codec = "AV1"
+                    elif "AVC" in fmt or "264" in fmt:
+                        codec = "H.264"
+                    else:
+                        codec = fmt or ""
+                    hdr_str = " ".join(
+                        str(x or "") for x in [track.hdr_format, track.hdr_format_compatibility, track.transfer_characteristics]
+                    )
+                    if "Dolby Vision" in hdr_str:
+                        hdr = "Dolby Vision"
+                    elif "HDR10+" in hdr_str:
+                        hdr = "HDR10+"
+                    elif "HDR" in hdr_str or "PQ" in hdr_str:
+                        hdr = "HDR10"
+                    elif "HLG" in hdr_str:
+                        hdr = "HLG"
+                elif track.track_type == "Audio" and not audio:
+                    audio = str(track.commercial_name or track.format or "")
+                    try:
+                        channels = int(track.channel_s or 0)
+                    except Exception:
+                        channels = 0
+        except Exception:
+            used_mediainfo = False
+
+    # Filename fallback / enrichment
+    if height >= 2000:
+        resolution = "2160p"
+    elif height >= 1000:
+        resolution = "1080p"
+    elif height >= 680:
+        resolution = "720p"
+    elif height >= 500:
+        resolution = "576p"
+    elif height > 0:
+        resolution = "480p"
+    else:
+        rm = RE_RES.search(stem)
+        if rm:
+            rval = rm.group(1).lower()
+            resolution = "2160p" if rval in {"4k", "uhd", "2160p"} else rval
+
+    if not hdr:
+        hm = RE_HDR.search(stem)
+        if hm:
+            hval = hm.group(1).lower()
+            if "dv" in hval or "dovi" in hval or "vision" in hval:
+                hdr = "Dolby Vision"
+            elif "hdr10+" in hval:
+                hdr = "HDR10+"
+            elif "hlg" in hval:
+                hdr = "HLG"
+            else:
+                hdr = "HDR10"
+
+    if not codec:
+        cm = RE_CODEC.search(stem)
+        if cm:
+            cval = cm.group(1).lower()
+            if "av1" in cval:
+                codec = "AV1"
+            elif "265" in cval or "hevc" in cval:
+                codec = "HEVC"
+            elif "264" in cval or "avc" in cval:
+                codec = "H.264"
+            else:
+                codec = cm.group(1).upper()
+
+    if not audio:
+        am = RE_AUDIO.findall(stem)
+        if am:
+            audio = " ".join(dict.fromkeys(x.upper() for x in am))
+            if "7.1" in audio:
+                channels = 8
+            elif "5.1" in audio:
+                channels = 6
+            elif "2.0" in audio:
+                channels = 2
+
+    sm = RE_SOURCE.search(stem)
+    if sm:
+        source = sm.group(1).upper()
+
+    gm = RE_GROUP.search(stem)
+    if gm:
+        release_group = gm.group(1)
+
+    # Composite quality score
+    res_scores = {"2160p": 4000, "1080p": 3000, "720p": 2000, "576p": 1200, "480p": 1000}
+    score = res_scores.get(resolution, 800)
+
+    src_scores = {"REMUX": 600, "BLURAY": 450, "BLU-RAY": 450, "WEB-DL": 380, "WEBDL": 380, "WEBRIP": 300, "BDRIP": 260, "HDTV": 200}
+    score += src_scores.get(source, 0)
+
+    hdr_scores = {"Dolby Vision": 350, "HDR10+": 300, "HDR10": 240, "HLG": 160}
+    score += hdr_scores.get(hdr, 0)
+
+    codec_scores = {"AV1": 220, "HEVC": 200, "H.264": 140}
+    score += codec_scores.get(codec, 40)
+
+    audio_upper = audio.upper()
+    if "ATMOS" in audio_upper or "TRUEHD" in audio_upper:
+        score += 220
+    elif "DTS-HD" in audio_upper or "DTS-X" in audio_upper:
+        score += 190
+    elif "EAC3" in audio_upper or "DDP" in audio_upper or "DD+" in audio_upper:
+        score += 130
+    elif "DTS" in audio_upper or "AC3" in audio_upper:
+        score += 90
+    score += min(channels * 15, 120)
+
+    if bitrate_kbps > 0:
+        score += min(int(bitrate_kbps / 250), 200)
+    else:
+        score += min(int(size_bytes / (100 * 1024 * 1024)), 150)
+
+    quality_label = " ".join(x for x in [resolution, source, hdr, codec] if x) or "SD"
+    return {
+        "score": score,
+        "resolution": resolution or "Unknown",
+        "source": source,
+        "hdr": hdr,
+        "codec": codec or "Unknown",
+        "audio": audio or "Unknown",
+        "channels": channels,
+        "bitrate_kbps": bitrate_kbps,
+        "release_group": release_group,
+        "size_bytes": size_bytes,
+        "quality_label": quality_label,
+        "used_mediainfo": used_mediainfo,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Safe File Operations: Chunked Copy, Atomic Replace & Quarantine
+# ---------------------------------------------------------------------------
+
+def safe_move_file(
+    src: str,
+    dst: str,
+    progress_cb=None,
+    cancel_check=None,
+) -> str:
+    src = norm_path(src)
+    dst = norm_path(dst)
+    if norm_key(src) == norm_key(dst):
+        return dst
+    if not os.path.exists(src):
+        raise FileNotFoundError(f"Source file not found: {src}")
+    if cancel_check:
+        cancel_check()
+
+    dst_dir = os.path.dirname(dst)
+    os.makedirs(dst_dir, exist_ok=True)
+    src_size = os.path.getsize(src)
+    tmp_dst = dst + ".sc_tmp"
+
+    with track_active_transfer([src, dst, tmp_dst]):
+        if same_drive(src, dst):
+            os.replace(src, dst)
+            if progress_cb:
+                progress_cb(src_size, src_size)
+            return dst
+
+        copied = 0
+        try:
+            with open(src, "rb") as f_in, open(tmp_dst, "wb") as f_out:
+                while True:
+                    if cancel_check:
+                        cancel_check()
+                    chunk = f_in.read(COPY_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    f_out.write(chunk)
+                    copied += len(chunk)
+                    if progress_cb:
+                        progress_cb(copied, src_size)
+                f_out.flush()
+                os.fsync(f_out.fileno())
+
+            tmp_size = os.path.getsize(tmp_dst)
+            if tmp_size != src_size:
+                raise IOError(f"Size verification failed: expected {src_size} B, got {tmp_size} B.")
+
+            os.replace(tmp_dst, dst)
+            os.remove(src)
+            return dst
+        except Exception:
+            if os.path.exists(tmp_dst):
+                try:
+                    os.remove(tmp_dst)
+                except OSError:
+                    pass
+            raise
+
+
+def quarantine_path(target_path: str, reason: str = "Quarantined") -> Dict[str, Any]:
+    target_path = norm_path(target_path)
+    if not os.path.exists(target_path):
+        return {"status": "missing", "original_path": target_path, "quarantine_path": ""}
+
+    size_bytes = 0
+    if os.path.isfile(target_path):
+        try:
+            size_bytes = os.path.getsize(target_path)
+        except OSError:
+            size_bytes = 0
+    else:
+        for root, _, files in os.walk(target_path):
+            for fn in files:
+                try:
+                    size_bytes += os.path.getsize(os.path.join(root, fn))
+                except OSError:
+                    pass
+
+    cfg = load_config(include_secrets=False)
+    mode = cfg.get("quarantine_mode", "recycle_bin")
+    q_dest = ""
+
+    if mode == "recycle_bin" and HAS_SEND2TRASH:
+        try:
+            send2trash(target_path)
+            q_dest = "Windows Recycle Bin"
+        except Exception:
+            mode = "folder"
+
+    if mode != "recycle_bin" or not q_dest:
+        drv = drive_root(target_path) or str(BASE_DIR)
+        q_root = os.path.join(drv, "_SonarrCompanion_Quarantine")
+        try:
+            os.makedirs(q_root, exist_ok=True)
+        except OSError:
+            q_root = os.path.join(str(BASE_DIR), "_SonarrCompanion_Quarantine")
+            os.makedirs(q_root, exist_ok=True)
+        stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        base_name = os.path.basename(target_path.rstrip("\\/"))
+        q_dest = os.path.join(q_root, f"{stamp}_{uuid.uuid4().hex[:6]}_{base_name}")
+        shutil.move(target_path, q_dest)
+
+    qid = uuid.uuid4().hex[:12]
+    with DB_LOCK:
+        conn = _get_conn()
+        try:
+            conn.execute(
+                "INSERT INTO quarantine_log(id, original_path, quarantine_path, size_bytes, reason, created_at) "
+                "VALUES(?, ?, ?, ?, ?, ?)",
+                (qid, target_path, q_dest, size_bytes, reason, utc_now_iso()),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    return {"id": qid, "original_path": target_path, "quarantine_path": q_dest, "size_bytes": size_bytes}
+
+
+def list_quarantine_items() -> List[Dict[str, Any]]:
+    with DB_LOCK:
+        conn = _get_conn()
+        try:
+            rows = conn.execute("SELECT * FROM quarantine_log ORDER BY created_at DESC LIMIT 300").fetchall()
+            items = []
+            for r in rows:
+                d = dict(r)
+                qp = d["quarantine_path"]
+                d["exists_on_disk"] = bool(qp and qp != "Windows Recycle Bin" and os.path.exists(qp))
+                items.append(d)
+            return items
+        finally:
+            conn.close()
+
+
+def purge_quarantine_item(qid: str) -> Dict[str, Any]:
+    with DB_LOCK:
+        conn = _get_conn()
+        try:
+            row = conn.execute("SELECT * FROM quarantine_log WHERE id=?", (qid,)).fetchone()
+            if not row:
+                raise ValueError("Quarantine record not found.")
+            qp = row["quarantine_path"]
+            if qp and qp != "Windows Recycle Bin" and os.path.exists(qp):
+                if os.path.isdir(qp):
+                    shutil.rmtree(qp)
+                else:
+                    os.remove(qp)
+            conn.execute("DELETE FROM quarantine_log WHERE id=?", (qid,))
+            conn.commit()
+            return {"purged": qid}
+        finally:
+            conn.close()
+
+
+def restore_quarantine_item(qid: str) -> Dict[str, Any]:
+    with DB_LOCK:
+        conn = _get_conn()
+        try:
+            row = conn.execute("SELECT * FROM quarantine_log WHERE id=?", (qid,)).fetchone()
+            if not row:
+                raise ValueError("Quarantine record not found.")
+            qp = row["quarantine_path"]
+            orig = row["original_path"]
+            if not qp or qp == "Windows Recycle Bin" or not os.path.exists(qp):
+                raise FileNotFoundError("Item cannot be restored from disk (already purged or in Windows Recycle Bin).")
+            os.makedirs(os.path.dirname(orig), exist_ok=True)
+            shutil.move(qp, orig)
+            conn.execute("DELETE FROM quarantine_log WHERE id=?", (qid,))
+            conn.commit()
+            return {"restored": orig}
+        finally:
+            conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Module 4: Torrent Client Seeding Guard & Retry Schedule
+# ---------------------------------------------------------------------------
+
+def _http_json(url: str, payload: Optional[Dict[str, Any]] = None, headers: Optional[Dict[str, str]] = None, timeout: float = 10.0, opener=None) -> Tuple[int, Dict[str, str], Any]:
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req_headers = {"Accept": "application/json", "User-Agent": f"{APP_NAME}/{APP_VERSION}"}
+    if data is not None:
+        req_headers["Content-Type"] = "application/json"
+    if headers:
+        req_headers.update(headers)
+    req = urllib.request.Request(url, data=data, headers=req_headers, method="POST" if data is not None else "GET")
+    open_fn = opener.open if opener is not None else urllib.request.urlopen
+    try:
+        with open_fn(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            return resp.status, dict(resp.headers), (json.loads(raw) if raw else {})
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
+        return exc.code, dict(exc.headers), body
+
+
+def get_active_torrent_paths(cfg_override: Optional[Dict[str, Any]] = None) -> Tuple[Set[str], Dict[str, Any]]:
+    """Returns normalised set of file/folder paths actively seeding or downloading."""
+    cfg = cfg_override if cfg_override is not None else load_config(include_secrets=True)
+    client = str(cfg.get("torrent_client") or "none").lower()
+    base_url = str(cfg.get("torrent_url") or "").strip().rstrip("/")
+    username = str(cfg.get("torrent_username") or "")
+    password = str(cfg.get("torrent_password") or "")
+    active_paths: Set[str] = set()
+
+    if client == "none" or not base_url:
+        return active_paths, {"client": "none", "connected": False, "active_torrents": 0}
+
+    if client == "qbittorrent":
+        cj = http.cookiejar.CookieJar()
+        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+        login_data = urllib.parse.urlencode({"username": username, "password": password}).encode("utf-8")
+        req = urllib.request.Request(f"{base_url}/api/v2/auth/login", data=login_data, method="POST")
+        with opener.open(req, timeout=10.0) as resp:
+            txt = resp.read().decode("utf-8", errors="replace").strip()
+            if txt.lower() != "ok.":
+                raise RuntimeError(f"qBittorrent authentication failed: {txt}")
+        with opener.open(f"{base_url}/api/v2/torrents/info", timeout=15.0) as resp:
+            torrents = json.loads(resp.read().decode("utf-8", errors="replace"))
+        active_states = {
+            "uploading", "stalledup", "forcedup", "queuedup", "checkingup",
+            "downloading", "stalleddl", "forceddl", "queueddl", "checkingdl", "metadl", "moving",
+        }
+        active_count = 0
+        for t in torrents:
+            st = str(t.get("state") or "").lower()
+            if st in active_states:
+                active_count += 1
+                cp = t.get("content_path") or ""
+                sp = t.get("save_path") or ""
+                nm = t.get("name") or ""
+                if cp:
+                    active_paths.add(norm_key(cp))
+                if sp and nm:
+                    active_paths.add(norm_key(os.path.join(sp, nm)))
+        return active_paths, {"client": "qbittorrent", "connected": True, "active_torrents": active_count, "total_torrents": len(torrents)}
+
+    if client == "transmission":
+        rpc_url = base_url if base_url.endswith("/transmission/rpc") else f"{base_url}/transmission/rpc"
+        headers: Dict[str, str] = {}
+        if username or password:
+            token = base64.b64encode(f"{username}:{password}".encode("utf-8")).decode("ascii")
+            headers["Authorization"] = f"Basic {token}"
+        payload = {"method": "torrent-get", "arguments": {"fields": ["name", "downloadDir", "status", "files"]}}
+        code, resp_hdrs, body = _http_json(rpc_url, payload=payload, headers=headers)
+        if code == 409:
+            sid = resp_hdrs.get("X-Transmission-Session-Id") or resp_hdrs.get("x-transmission-session-id")
+            if sid:
+                headers["X-Transmission-Session-Id"] = sid
+                code, _, body = _http_json(rpc_url, payload=payload, headers=headers)
+        if code != 200 or not isinstance(body, dict):
+            raise RuntimeError(f"Transmission RPC error (HTTP {code})")
+        torrents = (body.get("arguments") or {}).get("torrents") or []
+        active_count = 0
+        for t in torrents:
+            # status 0 = stopped; 1..6 = checking/downloading/seeding
+            if int(t.get("status") or 0) > 0:
+                active_count += 1
+                ddir = str(t.get("downloadDir") or "")
+                for f in (t.get("files") or []):
+                    fn = f.get("name")
+                    if ddir and fn:
+                        active_paths.add(norm_key(os.path.join(ddir, fn)))
+                if ddir and t.get("name"):
+                    active_paths.add(norm_key(os.path.join(ddir, t["name"])))
+        return active_paths, {"client": "transmission", "connected": True, "active_torrents": active_count, "total_torrents": len(torrents)}
+
+    if client == "deluge":
+        json_url = base_url if base_url.endswith("/json") else f"{base_url}/json"
+        cj = http.cookiejar.CookieJar()
+        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+        code, _, res = _http_json(json_url, payload={"id": 1, "method": "auth.login", "params": [password]}, opener=opener)
+        if code != 200 or not isinstance(res, dict) or not res.get("result"):
+            raise RuntimeError("Deluge Web JSON-RPC authentication failed.")
+        code, _, res = _http_json(
+            json_url,
+            payload={"id": 2, "method": "core.get_torrents_status", "params": [{}, ["name", "save_path", "state", "files"]]},
+            opener=opener,
+        )
+        if code != 200 or not isinstance(res, dict):
+            raise RuntimeError(f"Deluge RPC query failed (HTTP {code}).")
+        torrents = res.get("result") or {}
+        active_count = 0
+        for _, t in torrents.items():
+            state = str(t.get("state") or "").lower()
+            if state in {"seeding", "downloading", "checking", "queued", "moving"}:
+                active_count += 1
+                sp = str(t.get("save_path") or "")
+                if sp and t.get("name"):
+                    active_paths.add(norm_key(os.path.join(sp, t["name"])))
+                for f in (t.get("files") or []):
+                    fp = f.get("path")
+                    if sp and fp:
+                        active_paths.add(norm_key(os.path.join(sp, fp)))
+        return active_paths, {"client": "deluge", "connected": True, "active_torrents": active_count, "total_torrents": len(torrents)}
+
+    raise ValueError(f"Unsupported torrent client: {client}")
+
+
+def is_path_seeding(path: str, active_torrent_paths: Set[str]) -> bool:
+    if not active_torrent_paths or not path:
+        return False
+    pk = norm_key(path)
+    if pk in active_torrent_paths:
+        return True
+    for tp in active_torrent_paths:
+        if pk.startswith(tp + "\\") or pk.startswith(tp + "/") or tp.startswith(pk + "\\") or tp.startswith(pk + "/"):
+            return True
+    return False
+
+
+def enqueue_retry_move(job_type: str, label: str, payload: Dict[str, Any], reason: str) -> str:
+    rid = uuid.uuid4().hex[:12]
+    next_ts = time.time() + RETRY_DUE_INTERVAL
+    with DB_LOCK:
+        conn = _get_conn()
+        try:
+            conn.execute(
+                "INSERT INTO retry_move_queue(id, job_type, label, payload_json, reason, attempts, next_retry_at, created_at, last_error) "
+                "VALUES(?, ?, ?, ?, ?, 0, ?, ?, '')",
+                (rid, job_type, label, json.dumps(payload), reason, next_ts, utc_now_iso()),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    return rid
+
+
+def list_retry_queue() -> List[Dict[str, Any]]:
+    with DB_LOCK:
+        conn = _get_conn()
+        try:
+            rows = conn.execute("SELECT * FROM retry_move_queue ORDER BY created_at ASC").fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                try:
+                    d["payload"] = json.loads(d.pop("payload_json") or "{}")
+                except Exception:
+                    d["payload"] = {}
+                out.append(d)
+            return out
+        finally:
+            conn.close()
+
+
+def cancel_retry_item(rid: str) -> bool:
+    with DB_LOCK:
+        conn = _get_conn()
+        try:
+            cur = conn.execute("DELETE FROM retry_move_queue WHERE id=?", (rid,))
+            conn.commit()
+            return cur.rowcount > 0
+        finally:
+            conn.close()
+
+
+def execute_retry_item(rid: str) -> Dict[str, Any]:
+    with DB_LOCK:
+        conn = _get_conn()
+        try:
+            row = conn.execute("SELECT * FROM retry_move_queue WHERE id=?", (rid,)).fetchone()
+            if not row:
+                raise ValueError("Retry item not found.")
+            item = dict(row)
+        finally:
+            conn.close()
+
+    payload = json.loads(item["payload_json"])
+    job_type = item["job_type"]
+    label = item["label"]
+
+    try:
+        active_torrents, _ = get_active_torrent_paths()
+    except Exception:
+        active_torrents = set()
+
+    # Check if still seeding or locked
+    check_paths = []
+    if job_type == "duplicate_swap":
+        check_paths = [payload.get("winner_path", "")] + list(payload.get("loser_paths") or [])
+    elif job_type == "intake_route":
+        check_paths = list(payload.get("source_files") or [])
+
+    still_blocked = []
+    for p in check_paths:
+        if p and os.path.exists(p):
+            if is_path_seeding(p, active_torrents):
+                still_blocked.append(f"SEEDING: {os.path.basename(p)}")
+            elif is_file_locked(p):
+                still_blocked.append(f"LOCKED: {os.path.basename(p)}")
+
+    if still_blocked:
+        with DB_LOCK:
+            conn = _get_conn()
+            try:
+                conn.execute(
+                    "UPDATE retry_move_queue SET attempts=attempts+1, next_retry_at=?, last_error=? WHERE id=?",
+                    (time.time() + RETRY_DUE_INTERVAL, "; ".join(still_blocked[:3]), rid),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+        return {"executed": False, "reason": "; ".join(still_blocked[:3])}
+
+    # Clear of locks/seeding -> remove from retry queue and submit job
+    cancel_retry_item(rid)
+    if job_type == "duplicate_swap":
+        jid = submit_job("duplicate_swap", f"[Retry] {label}", lambda j: _run_duplicate_swap(j, payload), payload)
+        return {"executed": True, "job_id": jid}
+    if job_type == "intake_route":
+        jid = submit_job("intake_route", f"[Retry] {label}", lambda j: _run_intake_route(j, payload), payload)
+        return {"executed": True, "job_id": jid}
+    return {"executed": False, "reason": f"Unknown job type: {job_type}"}
+
+
+def _retry_worker_loop() -> None:
+    while not _SHUTDOWN_EVENT.is_set():
+        _SHUTDOWN_EVENT.wait(RETRY_POLL_INTERVAL)
+        if _SHUTDOWN_EVENT.is_set():
+            break
+        now = time.time()
+        try:
+            items = list_retry_queue()
+            for item in items:
+                if float(item.get("next_retry_at") or 0) <= now:
+                    try:
+                        execute_retry_item(item["id"])
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Module 9: Non-Blocking In-App Folder & Drive Browser
+# ---------------------------------------------------------------------------
+
+def _probe_single_drive(letter: str) -> Optional[Dict[str, Any]]:
+    root = f"{letter}:\\"
+    try:
+        usage = shutil.disk_usage(root)
+        return {
+            "path": root,
+            "letter": letter,
+            "online": True,
+            "total_gb": round(usage.total / (1024 ** 3), 2),
+            "free_gb": round(usage.free / (1024 ** 3), 2),
+            "used_gb": round(usage.used / (1024 ** 3), 2),
+            "used_pct": round((usage.used / usage.total) * 100, 1) if usage.total else 0.0,
+        }
+    except OSError:
+        return None
+
+
+def list_system_drives(force_refresh: bool = False) -> List[Dict[str, Any]]:
+    now = time.monotonic()
+    with DRIVE_CACHE_LOCK:
+        if not force_refresh and (now - _DRIVE_CACHE["ts"]) < DRIVE_CACHE_TTL and _DRIVE_CACHE["drives"]:
+            return list(_DRIVE_CACHE["drives"])
+
+    candidates: List[str] = []
+    if os.name == "nt":
+        k32 = ctypes.windll.kernel32
+        mask = k32.GetLogicalDrives()
+        for idx in range(26):
+            if mask & (1 << idx):
+                letter = chr(ord("A") + idx)
+                # 0=UNKNOWN, 1=NO_ROOT_DIR, 2=REMOVABLE, 3=FIXED, 4=REMOTE, 5=CDROM, 6=RAMDISK
+                dtype = k32.GetDriveTypeW(f"{letter}:\\")
+                if dtype in {2, 3, 4, 6}:
+                    candidates.append(letter)
+    else:
+        candidates = []
+
+    drives: List[Dict[str, Any]] = []
+    if candidates:
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=min(len(candidates), 12))
+        futures = {pool.submit(_probe_single_drive, ltr): ltr for ltr in candidates}
+        done, _ = concurrent.futures.wait(futures.keys(), timeout=DRIVE_PROBE_TIMEOUT)
+        for fut in done:
+            try:
+                res = fut.result(timeout=0)
+                if res:
+                    drives.append(res)
+            except Exception:
+                pass
+        pool.shutdown(wait=False, cancel_futures=True)
+        drives.sort(key=lambda d: d["letter"])
+
+    with DRIVE_CACHE_LOCK:
+        _DRIVE_CACHE["ts"] = time.monotonic()
+        _DRIVE_CACHE["drives"] = drives
+    return list(drives)
+
+
+def browse_directory(path: str = "") -> Dict[str, Any]:
+    if not path or not path.strip():
+        return {"current_path": "", "parent_path": "", "drives": list_system_drives(), "entries": []}
+    target = norm_path(path)
+    if not os.path.isdir(target):
+        raise FileNotFoundError(f"Directory does not exist or is offline: {target}")
+    entries: List[Dict[str, Any]] = []
+    try:
+        with os.scandir(target) as it:
+            for entry in it:
+                try:
+                    if entry.is_dir(follow_symlinks=False):
+                        entries.append({"name": entry.name, "path": norm_path(entry.path), "is_dir": True})
+                except OSError:
+                    continue
+    except OSError as exc:
+        raise OSError(f"Cannot read directory {target}: {exc}") from exc
+    entries.sort(key=lambda e: e["name"].lower())
+    parent = os.path.dirname(target.rstrip("\\/"))
+    if parent == target or len(target) <= 3:
+        parent = ""
+    return {
+        "current_path": target,
+        "parent_path": parent,
+        "drives": list_system_drives(),
+        "entries": entries,
+    }
+
+
+def browse_mkdir(parent_path: str, folder_name: str) -> Dict[str, Any]:
+    clean = sanitise_filename(folder_name)
+    if not clean:
+        raise ValueError("Folder name cannot be empty.")
+    target = norm_path(os.path.join(norm_path(parent_path), clean))
+    os.makedirs(target, exist_ok=True)
+    return {"created_path": target}
+
+
+# ---------------------------------------------------------------------------
+# Module 7: Drives & Folders Overview + Missing-on-Online-Drive Detection
+# ---------------------------------------------------------------------------
+
+def _get_missing_ignores() -> Dict[str, str]:
+    with DB_LOCK:
+        conn = _get_conn()
+        try:
+            return {r["path_key"]: r["original_path"] for r in conn.execute("SELECT path_key, original_path FROM missing_folder_ignores").fetchall()}
+        finally:
+            conn.close()
+
+
+def get_drives_overview() -> Dict[str, Any]:
+    cfg = load_config(include_secrets=False)
+    ignored_keys = {norm_key(p) for p in (cfg.get("ignored_folders") or [])}
+    missing_ignores = _get_missing_ignores()
+    online_drives = {d["letter"]: d for d in list_system_drives()}
+
+    def _inspect_folder(p: str, role: str) -> Dict[str, Any]:
+        np = norm_path(p)
+        nk = norm_key(np)
+        drv = os.path.splitdrive(np)[0].rstrip(":").upper()
+        drive_info = online_drives.get(drv)
+        drive_online = bool(drive_info)
+        exists = os.path.isdir(np) if drive_online else False
+        return {
+            "path": np,
+            "role": role,
+            "ignored": nk in ignored_keys,
+            "drive_letter": drv,
+            "drive_online": drive_online,
+            "exists": exists,
+            "missing_on_online_drive": drive_online and not exists and (nk not in missing_ignores),
+            "missing_ignored": nk in missing_ignores,
+            "total_gb": drive_info["total_gb"] if drive_info else 0,
+            "free_gb": drive_info["free_gb"] if drive_info else 0,
+            "used_gb": drive_info["used_gb"] if drive_info else 0,
+            "used_pct": drive_info["used_pct"] if drive_info else 0,
+        }
+
+    library = [_inspect_folder(p, "library") for p in (cfg.get("library_folders") or [])]
+    intake = [_inspect_folder(p, "intake") for p in (cfg.get("intake_folders") or [])]
+    missing_prompts = [f for f in (library + intake) if f["missing_on_online_drive"]]
+    missing_ignored_list = [{"path_key": k, "path": v} for k, v in missing_ignores.items()]
+
+    return {
+        "library_folders": library,
+        "intake_folders": intake,
+        "missing_prompts": missing_prompts,
+        "missing_ignored": missing_ignored_list,
+        "drives": list(online_drives.values()),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Modules 2, 3 & 8: Unified Multi-Drive Scan (Duplicates, Stranded, Empty)
+# ---------------------------------------------------------------------------
+
+def _prune_empty_ancestors(start_dir: str, stop_roots: Set[str]) -> List[str]:
+    removed: List[str] = []
+    cur = norm_path(start_dir)
+    for _ in range(4):
+        ck = norm_key(cur)
+        if not cur or ck in stop_roots or len(cur) <= 3:
+            break
+        if not os.path.isdir(cur):
+            break
+        try:
+            items = list(os.scandir(cur))
+        except OSError:
+            break
+        if len(items) == 0:
+            try:
+                os.rmdir(cur)
+                removed.append(cur)
+                cur = norm_path(os.path.dirname(cur))
+            except OSError:
+                break
+        else:
+            break
+    return removed
+
+
+def _expected_sonarr_season_folders(series_obj: Dict[str, Any]) -> Tuple[Set[str], List[str]]:
+    """Return (lowercase_set, display_list) of season folder names expected by Sonarr for this series."""
+    seasons = series_obj.get("seasons") or []
+    expected_display: List[str] = []
+    expected_lower: Set[str] = set()
+    for s in seasons:
+        snum = s.get("seasonNumber")
+        if snum is None:
+            continue
+        fname = format_season_folder(int(snum))
+        if fname.lower() not in expected_lower:
+            expected_lower.add(fname.lower())
+            expected_display.append(fname)
+    if not expected_display:
+        # Fallback if Sonarr series object had no seasons array
+        f1 = format_season_folder(1)
+        expected_display.append(f1)
+        expected_lower.add(f1.lower())
+    return expected_lower, expected_display
+
+
+def run_full_scan() -> Dict[str, Any]:
+    cfg = load_config(include_secrets=True)
+    ignored_keys = {norm_key(p) for p in (cfg.get("ignored_folders") or [])}
+    lib_folders = [norm_path(p) for p in (cfg.get("library_folders") or []) if norm_key(p) not in ignored_keys]
+    intake_folders = [norm_path(p) for p in (cfg.get("intake_folders") or []) if norm_key(p) not in ignored_keys]
+    staging_folder = norm_path(cfg.get("default_staging_folder") or "")
+    min_ep_bytes = int(cfg.get("min_episode_mb") or 45) * 1024 * 1024
+
+    try:
+        active_torrents, _ = get_active_torrent_paths(cfg)
+    except Exception:
+        active_torrents = set()
+
+    series_by_path = {
+        norm_key(str(s.get("path") or "")): s
+        for s in (_SONARR_CACHE.get("series") or [])
+        if s.get("path")
+    }
+    series_paths_set = set(series_by_path.keys())
+    episode_groups: Dict[str, List[Dict[str, Any]]] = {}
+    stranded_items: List[Dict[str, Any]] = []
+    empty_folders: List[Dict[str, Any]] = []
+    stale_season_folders: List[Dict[str, Any]] = []
+    video_count = 0
+
+    def _scan_root(root_dir: str, role: str) -> None:
+        nonlocal video_count
+        if not os.path.isdir(root_dir):
+            return
+        for dirpath, dirnames, filenames in os.walk(root_dir):
+            # Skip quarantine directory
+            dirnames[:] = [d for d in dirnames if d.lower() != "_sonarrcompanion_quarantine"]
+            for fn in filenames:
+                ext = os.path.splitext(fn)[1].lower()
+                if ext not in VIDEO_EXTENSIONS:
+                    continue
+                full_path = norm_path(os.path.join(dirpath, fn))
+                if is_active_transfer(full_path):
+                    continue
+                try:
+                    sz = os.path.getsize(full_path)
+                except OSError:
+                    continue
+                if is_sample_video_file(full_path, sz):
+                    continue
+                video_count += 1
+                ep_meta = parse_episode_metadata(full_path)
+                matched_series = match_sonarr_series(full_path, ep_meta)
+                qual = inspect_video_quality(full_path)
+                seeding = is_path_seeding(full_path, active_torrents)
+                locked = is_file_locked(full_path)
+
+                if matched_series:
+                    group_key = f"tvdb:{matched_series.get('tvdbId') or matched_series.get('id')}|{ep_meta['key']}"
+                    display_series = matched_series.get("title") or ep_meta["series_title"]
+                    series_id = matched_series.get("id")
+                    series_path = norm_path(str(matched_series.get("path") or ""))
+                else:
+                    group_key = f"local:{ep_meta['series_title_norm']}|{ep_meta['key']}"
+                    display_series = ep_meta["series_title"]
+                    series_id = None
+                    series_path = ""
+
+                entry = {
+                    "path": full_path,
+                    "filename": fn,
+                    "root": root_dir,
+                    "role": role,
+                    "size_bytes": sz,
+                    "ep_meta": ep_meta,
+                    "quality": qual,
+                    "series_id": series_id,
+                    "series_title": display_series,
+                    "series_path": series_path,
+                    "seeding": seeding,
+                    "locked": locked,
+                }
+                episode_groups.setdefault(group_key, []).append(entry)
+
+    for lf in lib_folders:
+        _scan_root(lf, "library")
+    for inf in intake_folders:
+        _scan_root(inf, "intake")
+    if staging_folder and norm_key(staging_folder) not in {norm_key(p) for p in lib_folders + intake_folders}:
+        _scan_root(staging_folder, "staging")
+
+    # 1. Build Duplicate Groups
+    duplicates: List[Dict[str, Any]] = []
+    duplicate_paths: Set[str] = set()
+    for gkey, items in episode_groups.items():
+        if len(items) < 2:
+            continue
+        # Rank highest quality score first, prefer library over intake on exact tie
+        ranked = sorted(
+            items,
+            key=lambda x: (x["quality"]["score"], 1 if x["role"] == "library" else 0, x["size_bytes"]),
+            reverse=True,
+        )
+        winner = ranked[0]
+        losers = ranked[1:]
+        for it in ranked:
+            duplicate_paths.add(norm_key(it["path"]))
+
+        # Compute target destination path
+        target_series_path = winner["series_path"]
+        series_obj = next((s for s in (_SONARR_CACHE.get("series") or []) if s.get("id") == winner["series_id"]), None)
+        ext = os.path.splitext(winner["path"])[1].lower()
+        target_name = format_sonarr_episode_name(series_obj, winner["ep_meta"], winner["quality"]["quality_label"], ext)
+        if target_series_path and norm_key(os.path.dirname(target_series_path)) not in ignored_keys:
+            season_dir = format_season_folder(winner["ep_meta"].get("season"))
+            target_path = norm_path(os.path.join(target_series_path, season_dir, target_name))
+        else:
+            target_path = norm_path(os.path.join(os.path.dirname(winner["path"]), target_name))
+
+        duplicates.append(
+            {
+                "id": uuid.uuid5(uuid.NAMESPACE_DNS, gkey).hex[:12],
+                "group_key": gkey,
+                "series_id": winner["series_id"],
+                "series_title": winner["series_title"],
+                "episode_key": winner["ep_meta"]["key"],
+                "winner": winner,
+                "losers": losers,
+                "target_path": target_path,
+                "any_seeding": any(x["seeding"] for x in ranked),
+                "any_locked": any(x["locked"] for x in ranked),
+            }
+        )
+    duplicates.sort(key=lambda d: (d["series_title"].lower(), d["episode_key"]))
+
+    # 2. Build Stranded Intake Items (single episodes & season packs)
+    intake_buckets: Dict[str, List[Dict[str, Any]]] = {}
+    for items in episode_groups.values():
+        for it in items:
+            if it["role"] not in {"intake", "staging"}:
+                continue
+            if it["role"] == "staging" and it["series_id"] is not None:
+                continue
+            if norm_key(it["path"]) in duplicate_paths:
+                continue
+            if it["size_bytes"] < min_ep_bytes:
+                continue
+            parent_dir = norm_path(os.path.dirname(it["path"]))
+            # Group files inside the same subfolder of intake as a Season Pack if > 1 video
+            is_top_level = norm_key(parent_dir) == norm_key(it["root"])
+            bucket_key = norm_key(it["path"]) if is_top_level else norm_key(parent_dir)
+            intake_buckets.setdefault(bucket_key, []).append(it)
+
+    for bkey, files in intake_buckets.items():
+        first = files[0]
+        is_pack = len(files) > 1
+        total_bytes = sum(f["size_bytes"] for f in files)
+        series_id = first["series_id"]
+        series_path = first["series_path"]
+        # Check if series root is ignored
+        dest_root_ignored = any(
+            norm_key(series_path).startswith(ik + "\\") or norm_key(series_path) == ik
+            for ik in ignored_keys
+        ) if series_path else False
+
+        if series_path and not dest_root_ignored:
+            dest_series_dir = series_path
+            route_mode = "sonarr_series"
+        elif staging_folder:
+            yr = f" ({first['ep_meta']['year']})" if first["ep_meta"].get("year") else ""
+            dest_series_dir = norm_path(os.path.join(staging_folder, sanitise_filename(f"{first['series_title']}{yr}")))
+            route_mode = "staging"
+        else:
+            dest_series_dir = ""
+            route_mode = "unconfigured"
+
+        stranded_items.append(
+            {
+                "id": uuid.uuid5(uuid.NAMESPACE_DNS, bkey).hex[:12],
+                "kind": "season_pack" if is_pack else "episode",
+                "title": first["series_title"],
+                "episode_summary": f"{len(files)} episodes" if is_pack else first["ep_meta"]["key"],
+                "series_id": series_id,
+                "source_dir": norm_path(os.path.dirname(first["path"])),
+                "intake_root": first["root"],
+                "files": files,
+                "total_bytes": total_bytes,
+                "dest_series_dir": dest_series_dir,
+                "route_mode": route_mode,
+                "any_seeding": any(f["seeding"] for f in files),
+                "any_locked": any(f["locked"] for f in files),
+            }
+        )
+    stranded_items.sort(key=lambda s: s["title"].lower())
+
+    # 3. Empty / No-Video Series & Season Folder Detection + Stale Season Folder Audit
+    for lf in lib_folders:
+        if not os.path.isdir(lf):
+            continue
+        try:
+            children = [e for e in os.scandir(lf) if e.is_dir(follow_symlinks=False) and e.name.lower() != "_sonarrcompanion_quarantine"]
+        except OSError:
+            continue
+        for child in children:
+            cpath = norm_path(child.path)
+            ckey = norm_key(cpath)
+            series_obj = series_by_path.get(ckey)
+            is_tracked_series = series_obj is not None
+            expected_lower: Set[str] = set()
+            expected_display: List[str] = []
+            real_season_ep_keys: Set[str] = set()
+            if is_tracked_series and series_obj is not None:
+                expected_lower, expected_display = _expected_sonarr_season_folders(series_obj)
+                # Pre-index episode keys already present in real/expected Sonarr season folders
+                try:
+                    for sub_entry in os.scandir(cpath):
+                        if sub_entry.is_dir(follow_symlinks=False) and sub_entry.name.lower() in expected_lower:
+                            for rroot, _, rfns in os.walk(sub_entry.path):
+                                for rfn in rfns:
+                                    rfp = norm_path(os.path.join(rroot, rfn))
+                                    if os.path.splitext(rfn)[1].lower() in VIDEO_EXTENSIONS and not is_sample_video_file(rfp):
+                                        real_season_ep_keys.add(parse_episode_metadata(rfp)["key"])
+                except OSError:
+                    pass
+
+            has_video = False
+            leftover_files: List[str] = []
+            season_empty: List[Dict[str, Any]] = []
+
+            for root, _, fns in os.walk(cpath):
+                dir_has_video = False
+                dir_leftovers: List[str] = []
+                for fn in fns:
+                    fp = norm_path(os.path.join(root, fn))
+                    ext = os.path.splitext(fn)[1].lower()
+                    if ext in VIDEO_EXTENSIONS and not is_sample_video_file(fp):
+                        has_video = True
+                        dir_has_video = True
+                    else:
+                        leftover_files.append(fp)
+                        dir_leftovers.append(fp)
+
+                # Inspect immediate subfolders of the series folder
+                if norm_key(root) != ckey and norm_key(os.path.dirname(root)) == ckey:
+                    sub_name = os.path.basename(root)
+                    sub_vid_count = 0
+                    sub_leftover_count = 0
+                    for sroot, _, sfns in os.walk(root):
+                        for sfn in sfns:
+                            sfp = norm_path(os.path.join(sroot, sfn))
+                            if os.path.splitext(sfn)[1].lower() in VIDEO_EXTENSIONS and not is_sample_video_file(sfp):
+                                sub_vid_count += 1
+                            else:
+                                sub_leftover_count += 1
+
+                    is_stale_name = is_tracked_series and (sub_name.lower() not in expected_lower)
+                    expected_hint = ", ".join(expected_display[:5]) + ("..." if len(expected_display) > 5 else "")
+
+                    if sub_vid_count == 0:
+                        if is_stale_name:
+                            season_empty.append(
+                                {
+                                    "id": uuid.uuid5(uuid.NAMESPACE_DNS, norm_key(root)).hex[:12],
+                                    "path": norm_path(root),
+                                    "name": f"{child.name}\\{sub_name}",
+                                    "scope": "season",
+                                    "sonarr_tracked": False,
+                                    "stale_season": True,
+                                    "badge": "STALE SEASON (NO VIDEO)",
+                                    "detail": f"Does not match Sonarr season naming (expected: {expected_hint})",
+                                    "leftover_count": sub_leftover_count,
+                                }
+                            )
+                        else:
+                            season_empty.append(
+                                {
+                                    "id": uuid.uuid5(uuid.NAMESPACE_DNS, norm_key(root)).hex[:12],
+                                    "path": norm_path(root),
+                                    "name": f"{child.name}\\{sub_name}",
+                                    "scope": "season",
+                                    "sonarr_tracked": is_tracked_series,
+                                    "stale_season": False,
+                                    "badge": "SONARR TRACKED" if is_tracked_series else "ORPHANED (NO VIDEO)",
+                                    "detail": "",
+                                    "leftover_count": sub_leftover_count,
+                                }
+                            )
+                    elif is_stale_name:
+                        missing_eps: List[Dict[str, Any]] = []
+                        dup_ep_count = 0
+                        for sroot, _, sfns in os.walk(root):
+                            for sfn in sfns:
+                                sfp = norm_path(os.path.join(sroot, sfn))
+                                ext = os.path.splitext(sfn)[1].lower()
+                                if ext not in VIDEO_EXTENSIONS or is_sample_video_file(sfp):
+                                    continue
+                                ep_meta = parse_episode_metadata(sfp)
+                                if ep_meta["key"] in real_season_ep_keys:
+                                    dup_ep_count += 1
+                                else:
+                                    qual = inspect_video_quality(sfp)
+                                    t_season = format_season_folder(ep_meta.get("season"))
+                                    t_name = format_sonarr_episode_name(series_obj, ep_meta, qual["quality_label"], ext)
+                                    t_path = norm_path(os.path.join(cpath, t_season, t_name))
+                                    try:
+                                        sz = os.path.getsize(sfp)
+                                    except OSError:
+                                        sz = 0
+                                    missing_eps.append(
+                                        {
+                                            "src_path": sfp,
+                                            "filename": sfn,
+                                            "episode_key": ep_meta["key"],
+                                            "target_season": t_season,
+                                            "target_path": t_path,
+                                            "size_bytes": sz,
+                                            "quality_label": qual["quality_label"],
+                                        }
+                                    )
+                        stale_season_folders.append(
+                            {
+                                "id": uuid.uuid5(uuid.NAMESPACE_DNS, norm_key(root)).hex[:12],
+                                "path": norm_path(root),
+                                "name": f"{child.name}\\{sub_name}",
+                                "series_id": (series_obj or {}).get("id"),
+                                "series_title": (series_obj or {}).get("title") or child.name,
+                                "series_path": cpath,
+                                "folder_name": sub_name,
+                                "video_count": sub_vid_count,
+                                "missing_episodes": missing_eps,
+                                "missing_count": len(missing_eps),
+                                "duplicate_count": dup_ep_count,
+                                "expected_seasons": expected_hint,
+                                "badge": "STALE SEASON (HAS VIDEO)",
+                            }
+                        )
+
+            if not has_video:
+                empty_folders.append(
+                    {
+                        "id": uuid.uuid5(uuid.NAMESPACE_DNS, ckey).hex[:12],
+                        "path": cpath,
+                        "name": child.name,
+                        "scope": "series",
+                        "sonarr_tracked": is_tracked_series,
+                        "stale_season": False,
+                        "badge": "SONARR TRACKED" if is_tracked_series else "ORPHANED (NO VIDEO)",
+                        "detail": "",
+                        "leftover_count": len(leftover_files),
+                    }
+                )
+            else:
+                empty_folders.extend(season_empty)
+    empty_folders.sort(key=lambda e: (e["sonarr_tracked"], not e.get("stale_season", False), e["name"].lower()))
+    stale_season_folders.sort(key=lambda s: s["name"].lower())
+
+    with SCAN_STATE_LOCK:
+        _SCAN_RESULTS["last_scan_at"] = utc_now_iso()
+        _SCAN_RESULTS["duplicates"] = duplicates
+        _SCAN_RESULTS["stranded"] = stranded_items
+        _SCAN_RESULTS["empty_folders"] = empty_folders
+        _SCAN_RESULTS["stale_season_folders"] = stale_season_folders
+        _SCAN_RESULTS["stats"] = {
+            "video_files_scanned": video_count,
+            "duplicate_groups": len(duplicates),
+            "stranded_items": len(stranded_items),
+            "empty_folders": len(empty_folders),
+            "stale_season_folders": len(stale_season_folders),
+        }
+    return dict(_SCAN_RESULTS)
+
+
+# ---------------------------------------------------------------------------
+# Duplicate Swap & Stranded Intake Execution Jobs
+# ---------------------------------------------------------------------------
+
+def _move_matching_subtitles(video_src: str, video_dst: str) -> List[str]:
+    moved = []
+    src_dir = os.path.dirname(video_src)
+    src_stem = os.path.splitext(os.path.basename(video_src))[0].lower()
+    dst_dir = os.path.dirname(video_dst)
+    dst_stem = os.path.splitext(os.path.basename(video_dst))[0]
+    if not os.path.isdir(src_dir):
+        return moved
+    try:
+        for entry in os.scandir(src_dir):
+            if not entry.is_file():
+                continue
+            ext = os.path.splitext(entry.name)[1].lower()
+            if ext not in SUBTITLE_EXTENSIONS:
+                continue
+            stem_lower = os.path.splitext(entry.name)[0].lower()
+            if stem_lower.startswith(src_stem):
+                lang_suffix = os.path.splitext(entry.name)[0][len(src_stem):]
+                sub_dst = norm_path(os.path.join(dst_dir, dst_stem + lang_suffix + ext))
+                try:
+                    safe_move_file(entry.path, sub_dst)
+                    moved.append(sub_dst)
+                except Exception:
+                    pass
+    except OSError:
+        pass
+    return moved
+
+
+def _run_duplicate_swap(job_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    winner_path = norm_path(payload["winner_path"])
+    loser_paths = [norm_path(p) for p in (payload.get("loser_paths") or [])]
+    target_path = norm_path(payload["target_path"])
+    series_id = payload.get("series_id")
+    label = payload.get("label") or os.path.basename(winner_path)
+
+    cfg = load_config(include_secrets=True)
+    stop_roots = {norm_key(p) for p in (cfg.get("library_folders") or []) + (cfg.get("intake_folders") or [])}
+    if cfg.get("default_staging_folder"):
+        stop_roots.add(norm_key(cfg["default_staging_folder"]))
+
+    try:
+        active_torrents, _ = get_active_torrent_paths(cfg)
+    except Exception:
+        active_torrents = set()
+
+    # Check locks/seeding mid-move; defer to persistent retry schedule if blocked
+    for p in [winner_path] + loser_paths:
+        if os.path.exists(p):
+            if is_path_seeding(p, active_torrents):
+                rid = enqueue_retry_move("duplicate_swap", label, payload, f"SEEDING: {os.path.basename(p)}")
+                return {"deferred": True, "retry_id": rid, "message": f"Deferred (seeding): {os.path.basename(p)}"}
+            if is_file_locked(p):
+                rid = enqueue_retry_move("duplicate_swap", label, payload, f"LOCKED: {os.path.basename(p)}")
+                return {"deferred": True, "retry_id": rid, "message": f"Deferred (file locked): {os.path.basename(p)}"}
+
+    # Quarantine inferior duplicates
+    quarantined = []
+    for idx, lp in enumerate(loser_paths):
+        check_job_cancelled(job_id)
+        if os.path.exists(lp) and norm_key(lp) != norm_key(winner_path):
+            update_job(job_id, progress=10 + (idx * 20 / max(1, len(loser_paths))), message=f"Quarantining {os.path.basename(lp)}...")
+            quarantined.append(quarantine_path(lp, reason=f"Inferior duplicate of {os.path.basename(winner_path)}"))
+            _prune_empty_ancestors(os.path.dirname(lp), stop_roots)
+
+    # Promote winner to target path
+    if os.path.exists(winner_path) and norm_key(winner_path) != norm_key(target_path):
+        check_job_cancelled(job_id)
+        winner_parent = os.path.dirname(winner_path)
+
+        def _prog(done_b: int, total_b: int):
+            pct = 35 + (55 * (done_b / total_b)) if total_b > 0 else 85
+            update_job(job_id, progress=pct, message=f"Promoting winner ({done_b // (1024*1024)} / {total_b // (1024*1024)} MB)...")
+
+        safe_move_file(winner_path, target_path, progress_cb=_prog, cancel_check=lambda: check_job_cancelled(job_id))
+        _move_matching_subtitles(winner_path, target_path)
+        _prune_empty_ancestors(winner_parent, stop_roots)
+
+    if series_id:
+        update_job(job_id, progress=95, message="Triggering Sonarr RescanSeries...")
+        trigger_sonarr_rescan(int(series_id))
+
+    # Remove resolved item from cached scan results
+    with SCAN_STATE_LOCK:
+        _SCAN_RESULTS["duplicates"] = [d for d in _SCAN_RESULTS["duplicates"] if d["id"] != payload.get("duplicate_id")]
+        _SCAN_RESULTS["stats"]["duplicate_groups"] = len(_SCAN_RESULTS["duplicates"])
+
+    return {
+        "target_path": target_path,
+        "quarantined_count": len(quarantined),
+        "message": f"Promoted {os.path.basename(target_path)} and quarantined {len(quarantined)} duplicate(s).",
+    }
+
+
+def _auto_register_series(title: str, dest_series_dir: str) -> Optional[int]:
+    try:
+        results = sonarr_request(f"/api/v3/series/lookup?term={urllib.parse.quote(title)}")
+        if not results:
+            return None
+        best = results[0]
+        qps = _SONARR_CACHE.get("quality_profiles") or sonarr_request("/api/v3/qualityprofile") or []
+        qp_id = qps[0]["id"] if qps else 1
+        root_folder = os.path.dirname(dest_series_dir)
+        payload = {
+            "title": best.get("title"),
+            "tvdbId": best.get("tvdbId"),
+            "qualityProfileId": qp_id,
+            "rootFolderPath": root_folder,
+            "path": dest_series_dir,
+            "monitored": True,
+            "seasonFolder": True,
+            "seriesType": best.get("seriesType", "standard"),
+            "addOptions": {"searchForMissingEpisodes": False, "ignoreEpisodesWithFiles": False},
+        }
+        created = sonarr_request("/api/v3/series", method="POST", payload=payload)
+        return created.get("id")
+    except Exception:
+        return None
+
+
+def _run_intake_route(job_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    files = list(payload.get("files") or [])
+    dest_series_dir = norm_path(payload.get("dest_series_dir") or "")
+    source_dir = norm_path(payload.get("source_dir") or "")
+    intake_root = norm_path(payload.get("intake_root") or "")
+    series_id = payload.get("series_id")
+    title = payload.get("title") or "Series"
+    label = payload.get("label") or title
+
+    if not dest_series_dir:
+        raise ValueError("No destination folder configured. Configure a Default Staging Folder in Settings.")
+
+    cfg = load_config(include_secrets=True)
+    stop_roots = {norm_key(p) for p in (cfg.get("library_folders") or []) + (cfg.get("intake_folders") or [])}
+    if cfg.get("default_staging_folder"):
+        stop_roots.add(norm_key(cfg["default_staging_folder"]))
+
+    try:
+        active_torrents, _ = get_active_torrent_paths(cfg)
+    except Exception:
+        active_torrents = set()
+
+    for f in files:
+        fp = norm_path(f["path"])
+        if os.path.exists(fp):
+            if is_path_seeding(fp, active_torrents):
+                rid = enqueue_retry_move("intake_route", label, payload, f"SEEDING: {os.path.basename(fp)}")
+                return {"deferred": True, "retry_id": rid, "message": f"Deferred (seeding): {os.path.basename(fp)}"}
+            if is_file_locked(fp):
+                rid = enqueue_retry_move("intake_route", label, payload, f"LOCKED: {os.path.basename(fp)}")
+                return {"deferred": True, "retry_id": rid, "message": f"Deferred (file locked): {os.path.basename(fp)}"}
+
+    series_obj = next((s for s in (_SONARR_CACHE.get("series") or []) if s.get("id") == series_id), None)
+    moved_count = 0
+    total_files = max(1, len(files))
+
+    for idx, f in enumerate(files):
+        check_job_cancelled(job_id)
+        src = norm_path(f["path"])
+        if not os.path.exists(src):
+            continue
+        ep_meta = f.get("ep_meta") or parse_episode_metadata(src)
+        qual = f.get("quality") or inspect_video_quality(src)
+        ext = os.path.splitext(src)[1].lower()
+        season_folder = format_season_folder(ep_meta.get("season"))
+        target_name = format_sonarr_episode_name(series_obj, ep_meta, qual.get("quality_label", ""), ext)
+        dst = norm_path(os.path.join(dest_series_dir, season_folder, target_name))
+
+        def _prog(done_b: int, total_b: int, i=idx):
+            base_pct = (i / total_files) * 80
+            span = 80 / total_files
+            pct = base_pct + (span * (done_b / total_b) if total_b > 0 else span)
+            update_job(job_id, progress=pct, message=f"Moving {os.path.basename(src)} ({i + 1}/{total_files})...")
+
+        safe_move_file(src, dst, progress_cb=_prog, cancel_check=lambda: check_job_cancelled(job_id))
+        _move_matching_subtitles(src, dst)
+        moved_count += 1
+
+    # Quarantine leftover torrent clutter inside subfolder (never the intake root itself)
+    if source_dir and norm_key(source_dir) != norm_key(intake_root) and os.path.isdir(source_dir):
+        update_job(job_id, progress=85, message="Cleaning leftover torrent clutter...")
+        for root, _, fns in os.walk(source_dir):
+            for fn in fns:
+                fp = norm_path(os.path.join(root, fn))
+                ext = os.path.splitext(fn)[1].lower()
+                if ext in CLUTTER_EXTENSIONS or is_sample_video_file(fp):
+                    try:
+                        quarantine_path(fp, reason="Torrent intake clutter")
+                    except Exception:
+                        pass
+        _prune_empty_ancestors(source_dir, stop_roots)
+
+    if not series_id and cfg.get("auto_register_unmapped"):
+        update_job(job_id, progress=92, message=f"Auto-registering {title} in Sonarr...")
+        series_id = _auto_register_series(title, dest_series_dir)
+
+    if series_id:
+        update_job(job_id, progress=96, message="Triggering Sonarr RescanSeries...")
+        trigger_sonarr_rescan(int(series_id))
+
+    with SCAN_STATE_LOCK:
+        _SCAN_RESULTS["stranded"] = [s for s in _SCAN_RESULTS["stranded"] if s["id"] != payload.get("stranded_id")]
+        _SCAN_RESULTS["stats"]["stranded_items"] = len(_SCAN_RESULTS["stranded"])
+
+    return {"moved_count": moved_count, "dest_series_dir": dest_series_dir, "message": f"Routed {moved_count} episode(s) to {dest_series_dir}."}
+
+
+# ---------------------------------------------------------------------------
+# Module 5: Series Groupings & Two-Phase Robocopy Series Move
+# ---------------------------------------------------------------------------
+
+def _dir_size_bytes(path: str) -> int:
+    total = 0
+    if not os.path.isdir(path):
+        return 0
+    for root, _, files in os.walk(path):
+        for fn in files:
+            try:
+                total += os.path.getsize(os.path.join(root, fn))
+            except OSError:
+                pass
+    return total
+
+
+def _run_robocopy_series_move(job_id: str, series_id: int, target_root: str) -> Dict[str, Any]:
+    series_obj = sonarr_request(f"/api/v3/series/{int(series_id)}")
+    src_path = norm_path(str(series_obj.get("path") or ""))
+    target_root = norm_path(target_root)
+    folder_name = os.path.basename(src_path.rstrip("\\/"))
+    dst_path = norm_path(os.path.join(target_root, folder_name))
+
+    if norm_key(src_path) == norm_key(dst_path):
+        return {"message": f"{series_obj.get('title')} is already in {target_root}."}
+
+    os.makedirs(target_root, exist_ok=True)
+    if os.path.isdir(src_path):
+        src_bytes = max(1, _dir_size_bytes(src_path))
+        update_job(job_id, progress=5, message=f"Moving {series_obj.get('title')} via robocopy...")
+
+        if same_drive(src_path, dst_path):
+            shutil.move(src_path, dst_path)
+            update_job(job_id, progress=85, message="Same-drive move complete. Updating Sonarr...")
+        else:
+            os.makedirs(dst_path, exist_ok=True)
+            cmd = ["robocopy.exe", src_path, dst_path, "/E", "/MOVE", "/R:2", "/W:3", "/NP", "/NDL", "/NFL"]
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=0x08000000 if os.name == "nt" else 0)
+            _register_job_subprocess(job_id, proc)
+            peak_dst_bytes = 0
+            try:
+                while proc.poll() is None:
+                    if is_job_cancelled(job_id):
+                        proc.terminate()
+                        raise JobCancelledError("Cancelled by user.")
+                    cur_bytes = _dir_size_bytes(dst_path)
+                    if cur_bytes > peak_dst_bytes:
+                        peak_dst_bytes = cur_bytes
+                    pct = min(85.0, 5.0 + (peak_dst_bytes / src_bytes) * 80.0)
+                    update_job(job_id, progress=pct, message=f"Moving {series_obj.get('title')} ({peak_dst_bytes // (1024*1024)} / {src_bytes // (1024*1024)} MB)...")
+                    time.sleep(1.0)
+            finally:
+                _register_job_subprocess(job_id, None)
+            rc = proc.returncode
+            # Robocopy exit codes 0-7 indicate success
+            if rc > 7:
+                stderr_txt = (proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else "")[:300]
+                raise RuntimeError(f"Robocopy failed with exit code {rc}: {stderr_txt}")
+            if os.path.isdir(src_path):
+                try:
+                    os.rmdir(src_path)
+                except OSError:
+                    pass
+
+    update_job(job_id, progress=90, message="Updating series path in Sonarr...")
+    series_obj["path"] = dst_path
+    series_obj["rootFolderPath"] = target_root
+    sonarr_request(f"/api/v3/series/{int(series_id)}", method="PUT", payload=series_obj)
+    trigger_sonarr_rescan(int(series_id))
+    return {"series_id": series_id, "new_path": dst_path, "message": f"Moved {series_obj.get('title')} to {dst_path}."}
+
+
+def list_series_groups_view() -> Dict[str, Any]:
+    cfg = load_config(include_secrets=False)
+    skip_zero_kb = bool(cfg.get("skip_zero_kb_series", True))
+    series_list = _SONARR_CACHE.get("series") or []
+    tags_by_id = {t["id"]: t["label"] for t in (_SONARR_CACHE.get("tags") or [])}
+
+    with DB_LOCK:
+        conn = _get_conn()
+        try:
+            custom_rows = [dict(r) for r in conn.execute("SELECT * FROM series_groups ORDER BY name ASC").fetchall()]
+            ignored_rows = {r["series_id"]: dict(r) for r in conn.execute("SELECT * FROM series_group_ignores").fetchall()}
+        finally:
+            conn.close()
+
+    for r in custom_rows:
+        try:
+            r["series_ids"] = json.loads(r["series_ids"] or "[]")
+        except Exception:
+            r["series_ids"] = []
+
+    enriched_series = []
+    networks: Dict[str, List[int]] = {}
+    genres: Dict[str, List[int]] = {}
+    tag_groups: Dict[str, List[int]] = {}
+
+    for s in series_list:
+        sid = s.get("id")
+        stats = s.get("statistics") or {}
+        size_on_disk = int(stats.get("sizeOnDisk") or 0)
+        if skip_zero_kb and size_on_disk == 0:
+            continue
+        s_tags = [tags_by_id.get(tid, str(tid)) for tid in (s.get("tags") or [])]
+        net = str(s.get("network") or "").strip()
+        if net:
+            networks.setdefault(net, []).append(sid)
+        for g in (s.get("genres") or []):
+            genres.setdefault(str(g), []).append(sid)
+        for tl in s_tags:
+            tag_groups.setdefault(tl, []).append(sid)
+        enriched_series.append(
+            {
+                "id": sid,
+                "title": s.get("title", ""),
+                "year": s.get("year"),
+                "path": norm_path(str(s.get("path") or "")),
+                "rootFolderPath": norm_path(str(s.get("rootFolderPath") or "")),
+                "network": net,
+                "genres": s.get("genres") or [],
+                "tags": s_tags,
+                "seriesType": s.get("seriesType", "standard"),
+                "status": s.get("status", ""),
+                "sizeOnDisk": size_on_disk,
+                "ignored": sid in ignored_rows,
+            }
+        )
+
+    sonarr_roots = [norm_path(str(r.get("path") or "")) for r in (_SONARR_CACHE.get("root_folders") or []) if r.get("path")]
+    sonarr_root_keys = {norm_key(p) for p in sonarr_roots}
+    ignored_keys = {norm_key(p) for p in (cfg.get("ignored_folders") or [])}
+    preset_parent = norm_path(cfg.get("series_groups_root_parent") or "")
+
+    unregistered_roots: List[Dict[str, Any]] = []
+    seen_unreg: Set[str] = set()
+
+    def _add_unreg(folder_path: str, source: str) -> None:
+        np = norm_path(folder_path)
+        nk = norm_key(np)
+        if not np or nk in sonarr_root_keys or nk in ignored_keys or nk in seen_unreg:
+            return
+        if not os.path.isdir(np):
+            return
+        seen_unreg.add(nk)
+        sub_count = 0
+        try:
+            sub_count = sum(1 for e in os.scandir(np) if e.is_dir(follow_symlinks=False) and e.name.lower() != "_sonarrcompanion_quarantine")
+        except OSError:
+            sub_count = 0
+        unregistered_roots.append(
+            {
+                "path": np,
+                "name": os.path.basename(np.rstrip("\\/")) or np,
+                "source": source,
+                "subfolder_count": sub_count,
+            }
+        )
+
+    for lf in (cfg.get("library_folders") or []):
+        _add_unreg(lf, "Library Folder")
+
+    if preset_parent and os.path.isdir(preset_parent):
+        try:
+            for entry in os.scandir(preset_parent):
+                if entry.is_dir(follow_symlinks=False) and entry.name.lower() != "_sonarrcompanion_quarantine":
+                    _add_unreg(entry.path, "Preset Parent Subfolder")
+        except OSError:
+            pass
+
+    unregistered_roots.sort(key=lambda r: r["path"].lower())
+
+    return {
+        "custom_groups": custom_rows,
+        "tag_groups": [{"name": k, "series_ids": v} for k, v in sorted(tag_groups.items())],
+        "network_groups": [{"name": k, "series_ids": v} for k, v in sorted(networks.items())],
+        "genre_groups": [{"name": k, "series_ids": v} for k, v in sorted(genres.items())],
+        "series": sorted(enriched_series, key=lambda x: x["title"].lower()),
+        "ignored_series": list(ignored_rows.values()),
+        "root_folders": sonarr_roots,
+        "unregistered_root_folders": unregistered_roots,
+        "preset_parent": preset_parent,
+        "skip_zero_kb_series": skip_zero_kb,
+    }
+
+
+def create_group_root_folder(folder_name: str, group_id: Optional[str] = None) -> Dict[str, Any]:
+    cfg = load_config(include_secrets=False)
+    parent = norm_path(cfg.get("series_groups_root_parent") or "")
+    if not parent:
+        raise ValueError("Preset Parent Folder is not configured.")
+    clean = sanitise_filename(folder_name)
+    if not clean:
+        raise ValueError("Folder name is required.")
+    new_path = norm_path(os.path.join(parent, clean))
+    os.makedirs(new_path, exist_ok=True)
+    # Register in Sonarr /api/v3/rootfolder
+    sonarr_registered = False
+    try:
+        sonarr_request("/api/v3/rootfolder", method="POST", payload={"path": new_path})
+        sonarr_registered = True
+    except SonarrAPIError as exc:
+        if "already exists" not in str(exc).lower() and "400" not in str(exc):
+            raise
+    # Add to library folders
+    libs = list(cfg.get("library_folders") or [])
+    if norm_key(new_path) not in {norm_key(p) for p in libs}:
+        libs.append(new_path)
+        save_config({"library_folders": libs})
+    if group_id:
+        with DB_LOCK:
+            conn = _get_conn()
+            try:
+                conn.execute("UPDATE series_groups SET target_root=? WHERE id=?", (new_path, group_id))
+                conn.commit()
+            finally:
+                conn.close()
+    return {"path": new_path, "sonarr_registered": sonarr_registered}
+
+
+# ---------------------------------------------------------------------------
+# Module 6: Routing Flows & Rules Engine
+# ---------------------------------------------------------------------------
+
+def list_routing_rules() -> List[Dict[str, Any]]:
+    with DB_LOCK:
+        conn = _get_conn()
+        try:
+            rows = conn.execute("SELECT * FROM routing_rules ORDER BY priority ASC, created_at ASC").fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                try:
+                    d["criteria"] = json.loads(d.pop("criteria_json") or "{}")
+                except Exception:
+                    d["criteria"] = {}
+                d["enabled"] = bool(d["enabled"])
+                out.append(d)
+            return out
+        finally:
+            conn.close()
+
+
+def _series_matches_criteria(series_obj: Dict[str, Any], criteria: Dict[str, Any], tags_by_id: Dict[int, str]) -> bool:
+    if not criteria:
+        return False
+    # Tags
+    req_tags = [t.strip().lower() for t in (criteria.get("tags") or []) if str(t).strip()]
+    if req_tags:
+        s_tags = {tags_by_id.get(tid, "").lower() for tid in (series_obj.get("tags") or [])}
+        if not any(rt in s_tags for rt in req_tags):
+            return False
+    # Genres
+    req_genres = [g.strip().lower() for g in (criteria.get("genres") or []) if str(g).strip()]
+    if req_genres:
+        s_genres = {str(g).lower() for g in (series_obj.get("genres") or [])}
+        if not any(rg in s_genres for rg in req_genres):
+            return False
+    # Network
+    req_net = str(criteria.get("network") or "").strip().lower()
+    if req_net and req_net not in str(series_obj.get("network") or "").lower():
+        return False
+    # Series type
+    req_type = str(criteria.get("seriesType") or "").strip().lower()
+    if req_type and str(series_obj.get("seriesType") or "").lower() != req_type:
+        return False
+    # Status
+    req_status = str(criteria.get("status") or "").strip().lower()
+    if req_status and str(series_obj.get("status") or "").lower() != req_status:
+        return False
+    # Quality profile
+    if criteria.get("qualityProfileId"):
+        if int(series_obj.get("qualityProfileId") or 0) != int(criteria["qualityProfileId"]):
+            return False
+    # Year range
+    yr = int(series_obj.get("year") or 0)
+    if criteria.get("yearMin") and yr < int(criteria["yearMin"]):
+        return False
+    if criteria.get("yearMax") and yr > int(criteria["yearMax"]):
+        return False
+    # Runtime range
+    rt = int(series_obj.get("runtime") or 0)
+    if criteria.get("runtimeMin") and rt < int(criteria["runtimeMin"]):
+        return False
+    if criteria.get("runtimeMax") and rt > int(criteria["runtimeMax"]):
+        return False
+    # Title keywords
+    kws = [k.strip().lower() for k in (criteria.get("titleKeywords") or []) if str(k).strip()]
+    if kws:
+        title_l = str(series_obj.get("title") or "").lower()
+        if not any(kw in title_l for kw in kws):
+            return False
+    return True
+
+
+def preview_routing_rules() -> Dict[str, Any]:
+    cfg = load_config(include_secrets=False)
+    ignored_folders = {norm_key(p) for p in (cfg.get("ignored_folders") or [])}
+    skip_zero_kb = bool(cfg.get("skip_zero_kb_series", True))
+    rules = [r for r in list_routing_rules() if r["enabled"] and r["target_root"]]
+    series_list = _SONARR_CACHE.get("series") or []
+    tags_by_id = {t["id"]: t["label"] for t in (_SONARR_CACHE.get("tags") or [])}
+
+    with DB_LOCK:
+        conn = _get_conn()
+        try:
+            routing_ignores = {r["series_id"] for r in conn.execute("SELECT series_id FROM routing_ignores").fetchall()}
+        finally:
+            conn.close()
+
+    proposals = []
+    for s in series_list:
+        sid = s.get("id")
+        if sid in routing_ignores:
+            continue
+        cur_root = norm_path(str(s.get("rootFolderPath") or os.path.dirname(str(s.get("path") or ""))))
+        if norm_key(cur_root) in ignored_folders:
+            continue
+        stats = s.get("statistics") or {}
+        size_on_disk = int(stats.get("sizeOnDisk") or 0)
+        if skip_zero_kb and size_on_disk == 0:
+            continue
+        for rule in rules:
+            if _series_matches_criteria(s, rule["criteria"], tags_by_id):
+                target_root = norm_path(rule["target_root"])
+                if norm_key(cur_root) != norm_key(target_root):
+                    proposals.append(
+                        {
+                            "series_id": sid,
+                            "title": s.get("title", ""),
+                            "current_path": norm_path(str(s.get("path") or "")),
+                            "current_root": cur_root,
+                            "target_root": target_root,
+                            "rule_id": rule["id"],
+                            "rule_name": rule["name"],
+                            "size_on_disk": size_on_disk,
+                        }
+                    )
+                break
+    return {"proposals": proposals, "count": len(proposals)}
+
+
+def import_sonarr_custom_filters() -> Dict[str, Any]:
+    filters = sonarr_request("/api/v3/customfilter") or []
+    existing = list_routing_rules()
+    max_prio = max((r["priority"] for r in existing), default=0)
+    imported = 0
+    tags_by_id = {t["id"]: t["label"] for t in (_SONARR_CACHE.get("tags") or [])}
+
+    with DB_LOCK:
+        conn = _get_conn()
+        try:
+            for cf in filters:
+                if str(cf.get("type") or "").lower() not in {"series", ""}:
+                    continue
+                label = str(cf.get("label") or "Sonarr Filter").strip()
+                criteria: Dict[str, Any] = {}
+                for f in (cf.get("filters") or []):
+                    key = str(f.get("key") or "").lower()
+                    val = f.get("value")
+                    if key == "tags" and isinstance(val, list):
+                        criteria["tags"] = [tags_by_id.get(v, str(v)) for v in val]
+                    elif key == "genres" and isinstance(val, list):
+                        criteria["genres"] = [str(v) for v in val]
+                    elif key == "network":
+                        criteria["network"] = val[0] if isinstance(val, list) and val else str(val or "")
+                    elif key == "seriestype":
+                        criteria["seriesType"] = val[0] if isinstance(val, list) and val else str(val or "")
+                    elif key == "status":
+                        criteria["status"] = val[0] if isinstance(val, list) and val else str(val or "")
+                    elif key == "qualityprofileid":
+                        criteria["qualityProfileId"] = int(val[0] if isinstance(val, list) and val else val)
+                max_prio += 10
+                rid = uuid.uuid4().hex[:12]
+                conn.execute(
+                    "INSERT INTO routing_rules(id, name, priority, enabled, criteria_json, target_root, created_at) "
+                    "VALUES(?, ?, ?, 0, ?, '', ?)",
+                    (rid, f"[Sonarr] {label}", max_prio, json.dumps(criteria), utc_now_iso()),
+                )
+                imported += 1
+            conn.commit()
+        finally:
+            conn.close()
+    return {"imported": imported}
+
+
+# ---------------------------------------------------------------------------
+# Module 10: Library Maintenance (Spinning HDD Defragmentation) + UAC
+# ---------------------------------------------------------------------------
+
+def is_admin() -> bool:
+    if os.name != "nt":
+        return False
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def detect_physical_drive_media() -> List[Dict[str, Any]]:
+    if os.name != "nt":
+        return []
+    ps_script = (
+        "$ErrorActionPreference='SilentlyContinue'; "
+        "$disks = Get-PhysicalDisk | Select-Object DeviceId, FriendlyName, MediaType, BusType, Size; "
+        "$parts = Get-Partition | Where-Object { $_.DriveLetter } | Select-Object DiskNumber, DriveLetter; "
+        "$out = foreach ($p in $parts) { "
+        "  $d = $disks | Where-Object { [string]$_.DeviceId -eq [string]$p.DiskNumber } | Select-Object -First 1; "
+        "  [PSCustomObject]@{ DriveLetter = [string]$p.DriveLetter; FriendlyName = if($d){$d.FriendlyName}else{'Unknown'}; "
+        "    MediaType = if($d){[string]$d.MediaType}else{'Unspecified'}; BusType = if($d){[string]$d.BusType}else{''} } "
+        "}; "
+        "$out | ConvertTo-Json -Compress"
+    )
+    try:
+        proc = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps_script],
+            capture_output=True,
+            text=True,
+            timeout=12,
+            creationflags=0x08000000,
+        )
+        raw = (proc.stdout or "").strip()
+        if not raw:
+            return []
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            parsed = [parsed]
+        results = []
+        for item in parsed:
+            mtype = str(item.get("MediaType") or "Unspecified").upper()
+            eligible = (mtype == "HDD")
+            results.append(
+                {
+                    "drive_letter": str(item.get("DriveLetter") or "").upper(),
+                    "friendly_name": str(item.get("FriendlyName") or "Unknown"),
+                    "media_type": mtype,
+                    "bus_type": str(item.get("BusType") or ""),
+                    "defrag_eligible": eligible,
+                }
+            )
+        results.sort(key=lambda x: x["drive_letter"])
+        return results
+    except Exception:
+        return []
+
+
+def _run_hdd_defrag(job_id: str, drive_letters: Optional[List[str]] = None) -> Dict[str, Any]:
+    if not is_admin():
+        raise PermissionError("Administrator privileges are required for HDD defragmentation. Use 'Restart as Administrator (UAC)'.")
+    cfg = load_config(include_secrets=False)
+    media_list = detect_physical_drive_media()
+    hdd_map = {m["drive_letter"]: m for m in media_list if m["defrag_eligible"]}
+
+    lib_drives = {
+        os.path.splitdrive(norm_path(p))[0].rstrip(":").upper()
+        for p in (cfg.get("library_folders") or [])
+        if os.path.splitdrive(norm_path(p))[0]
+    }
+    requested = {d.rstrip(":\\").upper() for d in (drive_letters or lib_drives)}
+    targets = sorted(d for d in requested if d in hdd_map)
+    skipped = sorted(d for d in requested if d not in hdd_map)
+
+    if not targets:
+        return {"defragged": [], "skipped": skipped, "message": "No verified spinning HDDs selected (SSDs and unverified drives skipped)."}
+
+    contig_path = str(cfg.get("defrag_contig_path") or "").strip()
+    if contig_path and not os.path.isfile(contig_path):
+        contig_path = ""
+    if not contig_path:
+        found = shutil.which("contig64.exe") or shutil.which("contig.exe")
+        if found:
+            contig_path = found
+
+    completed = []
+    for idx, drv in enumerate(targets):
+        update_job(job_id, progress=10 + (idx / len(targets)) * 80, message=f"Defragmenting verified HDD {drv}:\\...")
+        if contig_path:
+            # Defragment library folders on this HDD using contig64.exe
+            folders_on_drv = [
+                norm_path(p) for p in (cfg.get("library_folders") or [])
+                if os.path.splitdrive(norm_path(p))[0].rstrip(":").upper() == drv and os.path.isdir(norm_path(p))
+            ]
+            for folder in (folders_on_drv or [f"{drv}:\\"]):
+                for ext in VIDEO_EXTENSIONS:
+                    subprocess.run(
+                        [contig_path, "-accepteula", "-s", os.path.join(folder, f"*{ext}")],
+                        capture_output=True,
+                        timeout=3600,
+                        creationflags=0x08000000 if os.name == "nt" else 0,
+                    )
+            completed.append({"drive": f"{drv}:\\", "tool": "contig64.exe"})
+        else:
+            subprocess.run(
+                ["defrag.exe", f"{drv}:", "/D", "/U"],
+                capture_output=True,
+                timeout=7200,
+                creationflags=0x08000000 if os.name == "nt" else 0,
+            )
+            completed.append({"drive": f"{drv}:\\", "tool": "defrag.exe"})
+
+    save_config({"defrag_last_run": utc_now_iso()})
+    return {
+        "defragged": completed,
+        "skipped": skipped,
+        "message": f"Defragmented {len(completed)} HDD(s); skipped {len(skipped)} non-HDD/unverified drive(s).",
+    }
+
+
+def _defrag_scheduler_loop() -> None:
+    intervals_days = {"daily": 1, "weekly": 7, "biweekly": 14, "monthly": 30}
+    while not _SHUTDOWN_EVENT.is_set():
+        _SHUTDOWN_EVENT.wait(300.0)
+        if _SHUTDOWN_EVENT.is_set():
+            break
+        try:
+            cfg = load_config(include_secrets=False)
+            sched = str(cfg.get("defrag_schedule") or "off").lower()
+            days = intervals_days.get(sched)
+            if not days or not is_admin():
+                continue
+            last_str = str(cfg.get("defrag_last_run") or "")
+            due = True
+            if last_str:
+                try:
+                    last_dt = datetime.datetime.strptime(last_str, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+                    elapsed = (datetime.datetime.now(datetime.timezone.utc) - last_dt).total_seconds()
+                    due = elapsed >= (days * 86400)
+                except Exception:
+                    due = True
+            if due:
+                submit_job("hdd_defrag", f"Scheduled HDD Defragmentation ({sched})", lambda j: _run_hdd_defrag(j, None))
+        except Exception:
+            pass
+
+
+def restart_as_admin() -> Dict[str, Any]:
+    if os.name != "nt":
+        raise OSError("UAC elevation is only supported on Windows.")
+    if is_admin():
+        return {"already_admin": True, "message": "Already running with Administrator privileges."}
+    exe = sys.executable
+    params = "" if IS_FROZEN else f'"{os.path.abspath(__file__)}"'
+    rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, params, str(BASE_DIR), 1)
+    if rc <= 32:
+        raise PermissionError("UAC elevation was cancelled or denied.")
+    # Schedule graceful exit of current non-elevated instance
+    threading.Timer(1.0, _trigger_server_shutdown).start()
+    return {"elevating": True, "message": "Elevated instance launched. Restarting..."}
+
+
+# ---------------------------------------------------------------------------
+# Module 11: Opt-In GitHub Update Check & Graceful Shutdown
+# ---------------------------------------------------------------------------
+
+def check_github_update() -> Dict[str, Any]:
+    cfg = load_config(include_secrets=False)
+    repo = str(cfg.get("update_repo") or DEFAULT_CONFIG["update_repo"]).strip()
+    if not re.match(r"^[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+$", repo):
+        raise ValueError("Invalid GitHub repository format (expected owner/repo).")
+    url = f"https://api.github.com/repos/{repo}/releases/latest"
+    req = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json", "User-Agent": f"{APP_NAME}/{APP_VERSION}"})
+    with urllib.request.urlopen(req, timeout=10.0) as resp:
+        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    latest = str(data.get("tag_name") or "").strip()
+    return {
+        "current_version": APP_VERSION,
+        "latest_version": latest,
+        "update_available": bool(latest and latest != APP_VERSION),
+        "release_url": data.get("html_url", ""),
+        "published_at": data.get("published_at", ""),
+    }
+
+
+def _trigger_server_shutdown() -> None:
+    _SHUTDOWN_EVENT.set()
+    if _HTTP_SERVER is not None:
+        try:
+            _HTTP_SERVER.shutdown()
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# HTTP Server & REST API Routing
+# ---------------------------------------------------------------------------
+
+class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+class SonarrCompanionHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, format: str, *args: Any) -> None:
+        # Keep console output clean and avoid leaking query/header secrets
+        return
+
+    def _send_json(self, data: Any, status: int = 200) -> None:
+        raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _send_html(self, content: bytes, status: int = 200) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(content)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(content)
+
+    def _read_json_body(self) -> Dict[str, Any]:
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0:
+            return {}
+        if length > 10 * 1024 * 1024:
+            raise ValueError("Request payload too large.")
+        raw = self.rfile.read(length)
+        return json.loads(raw.decode("utf-8"))
+
+    def do_GET(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+
+        try:
+            if path in {"/", "/index.html", "/dashboard.html"}:
+                if not DASHBOARD_PATH.is_file():
+                    self._send_html(b"<h1>dashboard.html not found</h1>", status=404)
+                    return
+                self._send_html(DASHBOARD_PATH.read_bytes())
+                return
+
+            if path == "/api/health":
+                self._send_json(
+                    {
+                        "app": APP_NAME,
+                        "version": APP_VERSION,
+                        "port": BIND_PORT,
+                        "is_admin": is_admin(),
+                        "has_pymediainfo": HAS_PYMEDIAINFO,
+                        "has_send2trash": HAS_SEND2TRASH,
+                        "active_jobs": active_jobs_count(),
+                        "sonarr_synced_at": _SONARR_CACHE["synced_at"],
+                        "sonarr_series_count": len(_SONARR_CACHE["series"]),
+                    }
+                )
+                return
+
+            if path == "/api/config":
+                self._send_json(load_config(include_secrets=False))
+                return
+
+            if path == "/api/scan/results":
+                with SCAN_STATE_LOCK:
+                    self._send_json(dict(_SCAN_RESULTS))
+                return
+
+            if path == "/api/drives/overview":
+                self._send_json(get_drives_overview())
+                return
+
+            if path == "/api/jobs":
+                cfg = load_config(include_secrets=False)
+                self._send_json(
+                    {
+                        "jobs": list_jobs(),
+                        "active_count": active_jobs_count(),
+                        "sort_order": cfg.get("job_sort_order", "newest"),
+                        "auto_clear": bool(cfg.get("job_auto_clear", False)),
+                        "retry_queue": list_retry_queue(),
+                    }
+                )
+                return
+
+            if path == "/api/retry_queue":
+                self._send_json({"items": list_retry_queue()})
+                return
+
+            if path == "/api/series_groups":
+                self._send_json(list_series_groups_view())
+                return
+
+            if path == "/api/routing/rules":
+                self._send_json(
+                    {
+                        "rules": list_routing_rules(),
+                        "quality_profiles": _SONARR_CACHE.get("quality_profiles") or [],
+                        "tags": _SONARR_CACHE.get("tags") or [],
+                        "root_folders": [norm_path(str(r.get("path") or "")) for r in (_SONARR_CACHE.get("root_folders") or [])],
+                    }
+                )
+                return
+
+            if path == "/api/quarantine":
+                self._send_json({"items": list_quarantine_items()})
+                return
+
+            if path == "/api/maintenance/status":
+                cfg = load_config(include_secrets=False)
+                self._send_json(
+                    {
+                        "is_admin": is_admin(),
+                        "disks": detect_physical_drive_media(),
+                        "defrag_schedule": cfg.get("defrag_schedule", "off"),
+                        "defrag_contig_path": cfg.get("defrag_contig_path", ""),
+                        "defrag_last_run": cfg.get("defrag_last_run", ""),
+                    }
+                )
+                return
+
+            self._send_json({"error": f"Unknown endpoint: {path}"}, status=404)
+        except Exception as exc:
+            LOGGER.error("GET %s error: %s", path, exc)
+            self._send_json({"error": str(exc)}, status=500)
+
+    def do_POST(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+
+        try:
+            body = self._read_json_body()
+
+            # Config
+            if path == "/api/config":
+                updated = save_config(body)
+                self._send_json(updated)
+                return
+
+            # Sonarr Test & Sync
+            if path == "/api/sonarr/test":
+                test_cfg = load_config(include_secrets=True)
+                if body.get("sonarr_url"):
+                    test_cfg["sonarr_url"] = body["sonarr_url"]
+                if body.get("sonarr_api_key") and body["sonarr_api_key"] != MASKED_SECRET:
+                    test_cfg["sonarr_api_key"] = body["sonarr_api_key"]
+                st = sonarr_request("/api/v3/system/status", cfg_override=test_cfg)
+                self._send_json({"ok": True, "version": st.get("version", ""), "appName": st.get("appName", "Sonarr")})
+                return
+
+            if path == "/api/sonarr/sync":
+                res = sync_sonarr_state(auto_merge_roots=True)
+                self._send_json(res)
+                return
+
+            # Torrent Client Test
+            if path == "/api/torrent/test":
+                test_cfg = load_config(include_secrets=True)
+                for k in ("torrent_client", "torrent_url", "torrent_username"):
+                    if k in body:
+                        test_cfg[k] = body[k]
+                if body.get("torrent_password") and body["torrent_password"] != MASKED_SECRET:
+                    test_cfg["torrent_password"] = body["torrent_password"]
+                _, info = get_active_torrent_paths(cfg_override=test_cfg)
+                self._send_json({"ok": True, **info})
+                return
+
+            # Unified Scan
+            if path == "/api/scan":
+                jid = submit_job("scan", "Multi-Drive Library & Intake Scan", lambda j: _run_scan_job(j))
+                self._send_json({"job_id": jid})
+                return
+
+            # Duplicate Approve / Approve All
+            if path == "/api/duplicates/approve":
+                dup_id = body.get("id")
+                with SCAN_STATE_LOCK:
+                    dup = next((d for d in _SCAN_RESULTS["duplicates"] if d["id"] == dup_id), None)
+                if not dup:
+                    self._send_json({"error": "Duplicate group not found. Run a fresh scan."}, status=404)
+                    return
+                res = _queue_duplicate_item(dup)
+                self._send_json(res)
+                return
+
+            if path == "/api/duplicates/approve_all":
+                with SCAN_STATE_LOCK:
+                    all_dups = list(_SCAN_RESULTS["duplicates"])
+                queued = 0
+                deferred = 0
+                for dup in all_dups:
+                    r = _queue_duplicate_item(dup)
+                    if r.get("deferred"):
+                        deferred += 1
+                    else:
+                        queued += 1
+                self._send_json({"queued": queued, "deferred": deferred})
+                return
+
+            # Stranded Intake Route / Route All
+            if path == "/api/intake/route":
+                sid = body.get("id")
+                with SCAN_STATE_LOCK:
+                    item = next((s for s in _SCAN_RESULTS["stranded"] if s["id"] == sid), None)
+                if not item:
+                    self._send_json({"error": "Stranded item not found. Run a fresh scan."}, status=404)
+                    return
+                res = _queue_stranded_item(item)
+                self._send_json(res)
+                return
+
+            if path == "/api/intake/route_all":
+                with SCAN_STATE_LOCK:
+                    all_items = list(_SCAN_RESULTS["stranded"])
+                queued = 0
+                deferred = 0
+                for item in all_items:
+                    if item.get("dest_series_dir"):
+                        r = _queue_stranded_item(item)
+                        if r.get("deferred"):
+                            deferred += 1
+                        else:
+                            queued += 1
+                self._send_json({"queued": queued, "deferred": deferred})
+                return
+
+            # Empty / No-Video Folder Pruning
+            if path == "/api/empty_folders/prune":
+                paths_to_prune = body.get("paths") or []
+                include_tracked = bool(body.get("include_tracked", False))
+                with SCAN_STATE_LOCK:
+                    known = {norm_key(e["path"]): e for e in _SCAN_RESULTS["empty_folders"]}
+                selected = []
+                for p in paths_to_prune:
+                    meta = known.get(norm_key(p))
+                    if meta and (include_tracked or not meta["sonarr_tracked"]):
+                        selected.append(meta["path"])
+                if not selected:
+                    self._send_json({"error": "No eligible empty folders selected."}, status=400)
+                    return
+                jid = submit_job("prune_empty", f"Prune {len(selected)} Empty Folder(s)", lambda j: _run_prune_empty(j, selected))
+                self._send_json({"job_id": jid, "count": len(selected)})
+                return
+
+            # Rescue missing episodes from a stale/invalid season folder (and optionally prune it)
+            if path == "/api/stale_seasons/rescue_and_prune":
+                stale_id = str(body.get("id") or "")
+                prune_after = bool(body.get("prune_after", True))
+                with SCAN_STATE_LOCK:
+                    item = next((s for s in _SCAN_RESULTS.get("stale_season_folders") or [] if s["id"] == stale_id), None)
+                if not item:
+                    self._send_json({"error": "Stale season folder not found. Run a fresh scan."}, status=404)
+                    return
+                jid = submit_job(
+                    "rescue_stale_season",
+                    f"Rescue & Rename: {item['name']}",
+                    lambda j, it=dict(item), pa=prune_after: _run_rescue_stale_season(j, it, pa),
+                    {"stale_id": stale_id, "prune_after": prune_after},
+                )
+                self._send_json({"job_id": jid})
+                return
+
+            # Drives Management: Toggle Ignore, Move Library -> Intake, Missing Folder actions
+            if path == "/api/drives/toggle_ignore":
+                folder = norm_path(body.get("path") or "")
+                cfg = load_config(include_secrets=False)
+                ignored = list(cfg.get("ignored_folders") or [])
+                fk = norm_key(folder)
+                if fk in {norm_key(x) for x in ignored}:
+                    ignored = [x for x in ignored if norm_key(x) != fk]
+                else:
+                    ignored.append(folder)
+                save_config({"ignored_folders": ignored})
+                self._send_json(get_drives_overview())
+                return
+
+            if path == "/api/drives/move_to_intake":
+                folder = norm_path(body.get("path") or "")
+                cfg = load_config(include_secrets=False)
+                fk = norm_key(folder)
+                libs = [x for x in (cfg.get("library_folders") or []) if norm_key(x) != fk]
+                intakes = list(cfg.get("intake_folders") or [])
+                if fk not in {norm_key(x) for x in intakes}:
+                    intakes.append(folder)
+                marked = list(cfg.get("import_marked_folders") or [])
+                if fk not in {norm_key(x) for x in marked}:
+                    marked.append(folder)
+                save_config({"library_folders": libs, "intake_folders": intakes, "import_marked_folders": marked})
+                self._send_json(get_drives_overview())
+                return
+
+            if path == "/api/drives/missing_action":
+                action = body.get("action")
+                folder = norm_path(body.get("path") or "")
+                fk = norm_key(folder)
+                if action == "recreate":
+                    os.makedirs(folder, exist_ok=True)
+                elif action == "ignore":
+                    with DB_LOCK:
+                        conn = _get_conn()
+                        try:
+                            conn.execute(
+                                "INSERT OR REPLACE INTO missing_folder_ignores(path_key, original_path, created_at) VALUES(?, ?, ?)",
+                                (fk, folder, utc_now_iso()),
+                            )
+                            conn.commit()
+                        finally:
+                            conn.close()
+                elif action == "restore":
+                    with DB_LOCK:
+                        conn = _get_conn()
+                        try:
+                            conn.execute("DELETE FROM missing_folder_ignores WHERE path_key=?", (fk,))
+                            conn.commit()
+                        finally:
+                            conn.close()
+                self._send_json(get_drives_overview())
+                return
+
+            # In-App Folder Browser
+            if path == "/api/browse_dir":
+                self._send_json(browse_directory(str(body.get("path") or "")))
+                return
+
+            if path == "/api/browse_mkdir":
+                self._send_json(browse_mkdir(str(body.get("parent_path") or ""), str(body.get("folder_name") or "")))
+                return
+
+            # Series Groupings
+            if path == "/api/series_groups/save":
+                gid = body.get("id") or uuid.uuid4().hex[:12]
+                name = str(body.get("name") or "").strip()
+                if not name:
+                    raise ValueError("Group name is required.")
+                gtype = str(body.get("group_type") or "custom")
+                mval = str(body.get("match_value") or "")
+                troot = norm_path(str(body.get("target_root") or "")) if body.get("target_root") else ""
+                sids = json.dumps([int(x) for x in (body.get("series_ids") or [])])
+                with DB_LOCK:
+                    conn = _get_conn()
+                    try:
+                        conn.execute(
+                            "INSERT INTO series_groups(id, name, group_type, match_value, target_root, series_ids, created_at) "
+                            "VALUES(?, ?, ?, ?, ?, ?, ?) "
+                            "ON CONFLICT(id) DO UPDATE SET name=excluded.name, group_type=excluded.group_type, "
+                            "match_value=excluded.match_value, target_root=excluded.target_root, series_ids=excluded.series_ids",
+                            (gid, name, gtype, mval, troot, sids, utc_now_iso()),
+                        )
+                        conn.commit()
+                    finally:
+                        conn.close()
+                self._send_json(list_series_groups_view())
+                return
+
+            if path == "/api/series_groups/delete":
+                gid = str(body.get("id") or "")
+                with DB_LOCK:
+                    conn = _get_conn()
+                    try:
+                        conn.execute("DELETE FROM series_groups WHERE id=?", (gid,))
+                        conn.commit()
+                    finally:
+                        conn.close()
+                self._send_json(list_series_groups_view())
+                return
+
+            if path == "/api/series_groups/create_folder":
+                res = create_group_root_folder(str(body.get("folder_name") or ""), body.get("group_id"))
+                self._send_json(res)
+                return
+
+            if path == "/api/series_groups/import_root_folder":
+                folder_path = norm_path(str(body.get("path") or ""))
+                if not folder_path or not os.path.isdir(folder_path):
+                    raise FileNotFoundError(f"Root folder does not exist on disk: {folder_path}")
+                try:
+                    sonarr_request("/api/v3/rootfolder", method="POST", payload={"path": folder_path})
+                except SonarrAPIError as exc:
+                    if "already exists" not in str(exc).lower() and "400" not in str(exc):
+                        raise
+                try:
+                    _SONARR_CACHE["root_folders"] = sonarr_request("/api/v3/rootfolder") or _SONARR_CACHE["root_folders"]
+                except Exception:
+                    pass
+                cfg_cur = load_config(include_secrets=False)
+                libs = list(cfg_cur.get("library_folders") or [])
+                if norm_key(folder_path) not in {norm_key(p) for p in libs}:
+                    libs.append(folder_path)
+                    save_config({"library_folders": libs})
+                self._send_json(list_series_groups_view())
+                return
+
+            if path == "/api/series_groups/move":
+                series_ids = [int(x) for x in (body.get("series_ids") or [])]
+                target_root = norm_path(str(body.get("target_root") or ""))
+                if not series_ids or not target_root:
+                    raise ValueError("Select at least one series and a target root folder.")
+                job_ids = []
+                for sid in series_ids:
+                    sobj = next((s for s in (_SONARR_CACHE.get("series") or []) if s.get("id") == sid), None)
+                    title = sobj["title"] if sobj else f"Series #{sid}"
+                    jid = submit_job("series_move", f"Move Series: {title}", lambda j, s=sid, tr=target_root: _run_robocopy_series_move(j, s, tr))
+                    job_ids.append(jid)
+                self._send_json({"job_ids": job_ids, "count": len(job_ids)})
+                return
+
+            if path == "/api/series_groups/ignore":
+                sid = int(body["series_id"])
+                action = body.get("action", "ignore")
+                with DB_LOCK:
+                    conn = _get_conn()
+                    try:
+                        if action == "restore":
+                            conn.execute("DELETE FROM series_group_ignores WHERE series_id=?", (sid,))
+                        else:
+                            conn.execute(
+                                "INSERT OR REPLACE INTO series_group_ignores(series_id, title, path, reason, created_at) VALUES(?, ?, ?, ?, ?)",
+                                (sid, str(body.get("title") or ""), str(body.get("path") or ""), str(body.get("reason") or "Location override"), utc_now_iso()),
+                            )
+                        conn.commit()
+                    finally:
+                        conn.close()
+                self._send_json(list_series_groups_view())
+                return
+
+            if path == "/api/series_groups/bulk_delete":
+                series_ids = [int(x) for x in (body.get("series_ids") or [])]
+                add_exclusion = bool(body.get("add_exclusion", False))
+                if not series_ids:
+                    raise ValueError("No series selected.")
+                jid = submit_job(
+                    "bulk_delete_series",
+                    f"Quarantine & Delete {len(series_ids)} Series",
+                    lambda j: _run_bulk_delete_series(j, series_ids, add_exclusion),
+                )
+                self._send_json({"job_id": jid})
+                return
+
+            # Routing Flows & Rules Engine
+            if path == "/api/routing/rules/save":
+                rid = body.get("id") or uuid.uuid4().hex[:12]
+                name = str(body.get("name") or "").strip()
+                if not name:
+                    raise ValueError("Rule name is required.")
+                existing = list_routing_rules()
+                prio = int(body.get("priority") or (max((r["priority"] for r in existing), default=0) + 10))
+                enabled = 1 if body.get("enabled", True) else 0
+                criteria = json.dumps(body.get("criteria") or {})
+                target_root = norm_path(str(body.get("target_root") or "")) if body.get("target_root") else ""
+                with DB_LOCK:
+                    conn = _get_conn()
+                    try:
+                        conn.execute(
+                            "INSERT INTO routing_rules(id, name, priority, enabled, criteria_json, target_root, created_at) "
+                            "VALUES(?, ?, ?, ?, ?, ?, ?) "
+                            "ON CONFLICT(id) DO UPDATE SET name=excluded.name, priority=excluded.priority, "
+                            "enabled=excluded.enabled, criteria_json=excluded.criteria_json, target_root=excluded.target_root",
+                            (rid, name, prio, enabled, criteria, target_root, utc_now_iso()),
+                        )
+                        conn.commit()
+                    finally:
+                        conn.close()
+                self._send_json({"rules": list_routing_rules()})
+                return
+
+            if path == "/api/routing/rules/delete":
+                rid = str(body.get("id") or "")
+                with DB_LOCK:
+                    conn = _get_conn()
+                    try:
+                        conn.execute("DELETE FROM routing_rules WHERE id=?", (rid,))
+                        conn.commit()
+                    finally:
+                        conn.close()
+                self._send_json({"rules": list_routing_rules()})
+                return
+
+            if path == "/api/routing/rules/reorder":
+                rid = str(body.get("id") or "")
+                direction = str(body.get("direction") or "up")
+                rules = list_routing_rules()
+                idx = next((i for i, r in enumerate(rules) if r["id"] == rid), -1)
+                if idx >= 0:
+                    swap_idx = idx - 1 if direction == "up" else idx + 1
+                    if 0 <= swap_idx < len(rules):
+                        rules[idx], rules[swap_idx] = rules[swap_idx], rules[idx]
+                        with DB_LOCK:
+                            conn = _get_conn()
+                            try:
+                                for i, r in enumerate(rules):
+                                    conn.execute("UPDATE routing_rules SET priority=? WHERE id=?", ((i + 1) * 10, r["id"]))
+                                conn.commit()
+                            finally:
+                                conn.close()
+                self._send_json({"rules": list_routing_rules()})
+                return
+
+            if path == "/api/routing/import_custom_filters":
+                self._send_json(import_sonarr_custom_filters())
+                return
+
+            if path == "/api/routing/preview":
+                self._send_json(preview_routing_rules())
+                return
+
+            if path == "/api/routing/apply":
+                proposals = body.get("proposals") or preview_routing_rules()["proposals"]
+                job_ids = []
+                for p in proposals:
+                    sid = int(p["series_id"])
+                    tr = norm_path(p["target_root"])
+                    title = p.get("title") or f"Series #{sid}"
+                    jid = submit_job("routing_move", f"Route Series: {title}", lambda j, s=sid, t=tr: _run_robocopy_series_move(j, s, t))
+                    job_ids.append(jid)
+                self._send_json({"job_ids": job_ids, "count": len(job_ids)})
+                return
+
+            if path == "/api/routing/ignore":
+                sid = int(body["series_id"])
+                with DB_LOCK:
+                    conn = _get_conn()
+                    try:
+                        conn.execute(
+                            "INSERT OR REPLACE INTO routing_ignores(series_id, title, path, created_at) VALUES(?, ?, ?, ?)",
+                            (sid, str(body.get("title") or ""), str(body.get("path") or ""), utc_now_iso()),
+                        )
+                        conn.commit()
+                    finally:
+                        conn.close()
+                self._send_json({"ok": True})
+                return
+
+            # Retry Queue Actions
+            if path == "/api/retry_queue/retry_now":
+                res = execute_retry_item(str(body.get("id") or ""))
+                self._send_json(res)
+                return
+
+            if path == "/api/retry_queue/cancel":
+                ok = cancel_retry_item(str(body.get("id") or ""))
+                self._send_json({"cancelled": ok})
+                return
+
+            # Job Queue Controls
+            if path == "/api/jobs/clear":
+                removed = clear_completed_jobs()
+                self._send_json({"removed": removed})
+                return
+
+            if path == "/api/jobs/cancel":
+                if body.get("all"):
+                    self._send_json(cancel_all_active_jobs())
+                else:
+                    self._send_json(cancel_job(str(body.get("id") or "")))
+                return
+
+            # Quarantine Manager
+            if path == "/api/quarantine/purge":
+                self._send_json(purge_quarantine_item(str(body.get("id") or "")))
+                return
+
+            if path == "/api/quarantine/restore":
+                self._send_json(restore_quarantine_item(str(body.get("id") or "")))
+                return
+
+            # Maintenance: HDD Defrag & UAC Elevation
+            if path == "/api/maintenance/defrag":
+                if not is_admin():
+                    self._send_json({"error": "Administrator privileges are required. Click 'Restart as Administrator (UAC)' first."}, status=403)
+                    return
+                drives = body.get("drives")
+                jid = submit_job("hdd_defrag", "Spinning HDD Defragmentation", lambda j: _run_hdd_defrag(j, drives))
+                self._send_json({"job_id": jid})
+                return
+
+            if path == "/api/maintenance/elevate":
+                self._send_json(restart_as_admin())
+                return
+
+            # Opt-In Update Check
+            if path == "/api/check_update":
+                self._send_json(check_github_update())
+                return
+
+            # Active-Job Shutdown Guard
+            if path == "/api/shutdown":
+                force = bool(body.get("force", False))
+                running = active_jobs_count()
+                if running > 0 and not force:
+                    self._send_json(
+                        {
+                            "error": "Active jobs are currently running.",
+                            "active_jobs": running,
+                            "requires_confirmation": True,
+                        },
+                        status=409,
+                    )
+                    return
+                self._send_json({"shutting_down": True})
+                threading.Timer(0.4, _trigger_server_shutdown).start()
+                return
+
+            self._send_json({"error": f"Unknown endpoint: {path}"}, status=404)
+        except Exception as exc:
+            LOGGER.error("POST %s error: %s", path, exc)
+            self._send_json({"error": str(exc)}, status=400)
+
+
+# ---------------------------------------------------------------------------
+# Helper Job Wrappers
+# ---------------------------------------------------------------------------
+
+def _run_scan_job(job_id: str) -> Dict[str, Any]:
+    update_job(job_id, progress=10, message="Scanning configured library and intake folders...")
+    res = run_full_scan()
+    st = res["stats"]
+    return {
+        "stats": st,
+        "message": (
+            f"Scanned {st['video_files_scanned']} video(s): {st['duplicate_groups']} duplicate(s), "
+            f"{st['stranded_items']} stranded, {st['empty_folders']} empty/stale folder(s), "
+            f"{st.get('stale_season_folders', 0)} stale season folder(s) with video."
+        ),
+    }
+
+
+def _queue_duplicate_item(dup: Dict[str, Any]) -> Dict[str, Any]:
+    payload = {
+        "duplicate_id": dup["id"],
+        "winner_path": dup["winner"]["path"],
+        "loser_paths": [l["path"] for l in dup["losers"]],
+        "target_path": dup["target_path"],
+        "series_id": dup["series_id"],
+        "label": f"{dup['series_title']} {dup['episode_key']}",
+    }
+    if dup.get("any_seeding") or dup.get("any_locked"):
+        reason = "SEEDING" if dup.get("any_seeding") else "LOCKED"
+        rid = enqueue_retry_move("duplicate_swap", payload["label"], payload, f"{reason}: queued for automatic retry")
+        return {"deferred": True, "retry_id": rid}
+    jid = submit_job("duplicate_swap", f"Swap Duplicate: {payload['label']}", lambda j: _run_duplicate_swap(j, payload), payload)
+    return {"deferred": False, "job_id": jid}
+
+
+def _queue_stranded_item(item: Dict[str, Any]) -> Dict[str, Any]:
+    payload = {
+        "stranded_id": item["id"],
+        "title": item["title"],
+        "series_id": item["series_id"],
+        "source_dir": item["source_dir"],
+        "intake_root": item["intake_root"],
+        "dest_series_dir": item["dest_series_dir"],
+        "files": item["files"],
+        "source_files": [f["path"] for f in item["files"]],
+        "label": f"{item['title']} ({item['episode_summary']})",
+    }
+    if item.get("any_seeding") or item.get("any_locked"):
+        reason = "SEEDING" if item.get("any_seeding") else "LOCKED"
+        rid = enqueue_retry_move("intake_route", payload["label"], payload, f"{reason}: queued for automatic retry")
+        return {"deferred": True, "retry_id": rid}
+    jid = submit_job("intake_route", f"Route Intake: {payload['label']}", lambda j: _run_intake_route(j, payload), payload)
+    return {"deferred": False, "job_id": jid}
+
+
+def _run_rescue_stale_season(job_id: str, item: Dict[str, Any], prune_after: bool = True) -> Dict[str, Any]:
+    stale_dir = norm_path(item["path"])
+    missing_eps = list(item.get("missing_episodes") or [])
+    series_id = item.get("series_id")
+    moved = 0
+    total = max(1, len(missing_eps))
+
+    for idx, ep in enumerate(missing_eps):
+        check_job_cancelled(job_id)
+        src = norm_path(ep["src_path"])
+        dst = norm_path(ep["target_path"])
+        if not os.path.exists(src):
+            continue
+        if is_file_locked(src):
+            raise OSError(f"File is locked and cannot be moved right now: {os.path.basename(src)}")
+
+        def _prog(done_b: int, total_b: int, i=idx, fn=ep["filename"]):
+            base_pct = (i / total) * 75.0
+            span = 75.0 / total
+            pct = base_pct + (span * (done_b / total_b) if total_b > 0 else span)
+            update_job(job_id, progress=pct, message=f"Moving {fn} ({i + 1}/{total})...")
+
+        safe_move_file(src, dst, progress_cb=_prog, cancel_check=lambda: check_job_cancelled(job_id))
+        _move_matching_subtitles(src, dst)
+        moved += 1
+
+    # Check if any non-sample video files remain in the stale folder before pruning
+    remaining_videos = 0
+    if os.path.isdir(stale_dir):
+        for root, _, fns in os.walk(stale_dir):
+            for fn in fns:
+                fp = norm_path(os.path.join(root, fn))
+                if os.path.splitext(fn)[1].lower() in VIDEO_EXTENSIONS and not is_sample_video_file(fp):
+                    remaining_videos += 1
+
+    pruned = False
+    if prune_after and remaining_videos == 0 and os.path.isdir(stale_dir):
+        update_job(job_id, progress=85, message="Quarantining leftovers and removing stale folder...")
+        for root, _, fns in os.walk(stale_dir):
+            for fn in fns:
+                fp = norm_path(os.path.join(root, fn))
+                try:
+                    quarantine_path(fp, reason=f"Leftover file in pruned stale season folder: {item['name']}")
+                except Exception:
+                    pass
+        try:
+            shutil.rmtree(stale_dir)
+            pruned = True
+        except OSError:
+            pass
+
+    if series_id:
+        update_job(job_id, progress=95, message="Triggering Sonarr RescanSeries...")
+        trigger_sonarr_rescan(int(series_id))
+
+    with SCAN_STATE_LOCK:
+        if pruned or remaining_videos == 0:
+            _SCAN_RESULTS["stale_season_folders"] = [
+                s for s in (_SCAN_RESULTS.get("stale_season_folders") or []) if s["id"] != item["id"]
+            ]
+        else:
+            for s in (_SCAN_RESULTS.get("stale_season_folders") or []):
+                if s["id"] == item["id"]:
+                    s["missing_episodes"] = []
+                    s["missing_count"] = 0
+                    s["video_count"] = remaining_videos
+        _SCAN_RESULTS["stats"]["stale_season_folders"] = len(_SCAN_RESULTS.get("stale_season_folders") or [])
+
+    if pruned:
+        msg = f"Moved & renamed {moved} missing episode(s) and pruned stale folder {item['name']}."
+    elif remaining_videos > 0:
+        msg = f"Moved & renamed {moved} missing episode(s); {remaining_videos} duplicate video(s) left in {item['name']} (resolve via Duplicates tab)."
+    else:
+        msg = f"Moved & renamed {moved} missing episode(s) from {item['name']}."
+    return {"moved": moved, "pruned": pruned, "remaining_videos": remaining_videos, "message": msg}
+
+
+def _run_prune_empty(job_id: str, paths: List[str]) -> Dict[str, Any]:
+    pruned = 0
+    for idx, folder in enumerate(paths):
+        check_job_cancelled(job_id)
+        update_job(job_id, progress=(idx / max(1, len(paths))) * 90, message=f"Pruning {os.path.basename(folder)}...")
+        if not os.path.isdir(folder):
+            continue
+        # Quarantine leftover non-video files first for reversibility
+        for root, _, fns in os.walk(folder):
+            for fn in fns:
+                fp = norm_path(os.path.join(root, fn))
+                try:
+                    quarantine_path(fp, reason="Leftover non-video file in pruned folder")
+                except Exception:
+                    pass
+        try:
+            shutil.rmtree(folder)
+            pruned += 1
+        except OSError:
+            pass
+    with SCAN_STATE_LOCK:
+        pruned_keys = {norm_key(p) for p in paths}
+        _SCAN_RESULTS["empty_folders"] = [e for e in _SCAN_RESULTS["empty_folders"] if norm_key(e["path"]) not in pruned_keys]
+        _SCAN_RESULTS["stats"]["empty_folders"] = len(_SCAN_RESULTS["empty_folders"])
+    return {"pruned": pruned, "message": f"Pruned {pruned} empty/no-video folder(s)."}
+
+
+def _run_bulk_delete_series(job_id: str, series_ids: List[int], add_exclusion: bool) -> Dict[str, Any]:
+    deleted = 0
+    for idx, sid in enumerate(series_ids):
+        check_job_cancelled(job_id)
+        update_job(job_id, progress=(idx / max(1, len(series_ids))) * 90, message=f"Processing series #{sid}...")
+        sobj = sonarr_request(f"/api/v3/series/{sid}")
+        spath = norm_path(str(sobj.get("path") or ""))
+        if spath and os.path.isdir(spath):
+            quarantine_path(spath, reason=f"Bulk deleted series: {sobj.get('title')}")
+        excl = "true" if add_exclusion else "false"
+        sonarr_request(f"/api/v3/series/{sid}?deleteFiles=false&addImportListExclusion={excl}", method="DELETE")
+        deleted += 1
+    try:
+        sync_sonarr_state(auto_merge_roots=False)
+    except Exception:
+        pass
+    return {"deleted": deleted, "message": f"Quarantined and removed {deleted} series from Sonarr."}
+
+
+# ---------------------------------------------------------------------------
+# Entrypoint
+# ---------------------------------------------------------------------------
+
+def ensure_dependencies() -> None:
+    """Install missing runtime libraries (pymediainfo, send2trash) automatically via pip."""
+    global MediaInfo, HAS_PYMEDIAINFO, send2trash, HAS_SEND2TRASH
+    if IS_FROZEN or "--no-auto-install" in sys.argv or os.environ.get("SC_NO_AUTO_INSTALL") == "1":
+        return
+    required = [
+        ("pymediainfo", "pymediainfo>=6.1.0"),
+        ("send2trash", "send2trash>=1.8.3"),
+    ]
+    missing = [spec for mod, spec in required if importlib.util.find_spec(mod) is None]
+    if not missing:
+        return
+    LOGGER.info("Missing Python libraries detected (%s). Attempting automatic pip install...", ", ".join(missing))
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-m", "pip", "install", "--quiet", "--disable-pip-version-check", *missing],
+            capture_output=True,
+            text=True,
+            timeout=90,
+            creationflags=0x08000000 if os.name == "nt" else 0,
+        )
+        if proc.returncode == 0:
+            LOGGER.info("Successfully installed missing libraries: %s", ", ".join(missing))
+        else:
+            LOGGER.warning("pip install returned exit code %d: %s", proc.returncode, (proc.stderr or proc.stdout or "").strip()[:300])
+    except Exception as exc:
+        LOGGER.warning("Automatic library installation skipped/failed: %s", exc)
+
+    if not HAS_PYMEDIAINFO:
+        try:
+            from pymediainfo import MediaInfo as _MI  # type: ignore
+            MediaInfo = _MI
+            HAS_PYMEDIAINFO = True
+        except Exception:
+            pass
+    if not HAS_SEND2TRASH:
+        try:
+            from send2trash import send2trash as _S2T  # type: ignore
+            send2trash = _S2T
+            HAS_SEND2TRASH = True
+        except Exception:
+            pass
+
+
+def _shutdown_existing_instance(host: str, port: int, timeout_s: float = 8.0) -> None:
+    """Gracefully shut down any previous Sonarr Companion instance listening on host:port."""
+    health_url = f"http://{host}:{port}/api/health"
+    shutdown_url = f"http://{host}:{port}/api/shutdown"
+    try:
+        with urllib.request.urlopen(health_url, timeout=0.5) as resp:
+            if resp.status != 200:
+                return
+            info = json.loads(resp.read().decode("utf-8", errors="replace"))
+            if info.get("app") != APP_NAME:
+                return
+    except Exception:
+        return
+
+    LOGGER.info("Existing %s session detected on http://%s:%d — requesting graceful shutdown...", APP_NAME, host, port)
+    try:
+        req = urllib.request.Request(
+            shutdown_url,
+            data=json.dumps({"force": False}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=3.0):
+            pass
+    except urllib.error.HTTPError as exc:
+        if exc.code == 409:
+            LOGGER.warning("Previous session has active jobs running (HTTP 409); waiting briefly before retrying...")
+            # Respect active jobs unless explicitly forced via --force-restart
+            if "--force-restart" in sys.argv:
+                req_f = urllib.request.Request(
+                    shutdown_url,
+                    data=json.dumps({"force": True}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                try:
+                    with urllib.request.urlopen(req_f, timeout=3.0):
+                        pass
+                except Exception:
+                    pass
+            else:
+                raise RuntimeError("Previous session has active jobs running. Wait for jobs to finish or use Force Close.") from exc
+    except Exception:
+        pass
+
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        try:
+            with urllib.request.urlopen(health_url, timeout=0.6):
+                time.sleep(0.35)
+        except Exception:
+            LOGGER.info("Previous %s session stopped cleanly.", APP_NAME)
+            time.sleep(0.3)
+            return
+    LOGGER.warning("Timed out waiting for previous %s session to release port %d.", APP_NAME, port)
+
+
+def _open_dashboard_tab(url: str) -> None:
+    try:
+        opened = webbrowser.open_new_tab(url)
+        if not opened and os.name == "nt":
+            os.startfile(url)
+        LOGGER.info("Opened dashboard in default browser: %s", url)
+    except Exception as exc:
+        LOGGER.warning("Could not open browser tab automatically: %s", exc)
+
+
+def start_server(host: str = BIND_HOST, port: int = BIND_PORT, open_browser: bool = True) -> None:
+    global _HTTP_SERVER
+    setup_logging()
+    sys.excepthook = _log_uncaught_exception
+    threading.excepthook = _log_thread_exception
+
+    LOGGER.info("Starting %s %s (Python %s) on http://%s:%d", APP_NAME, APP_VERSION, sys.version.split()[0], host, port)
+    LOGGER.info("Database: %s | Logfile: %s | Admin: %s", DB_PATH, LOG_PATH, is_admin())
+    ensure_dependencies()
+    _shutdown_existing_instance(host, port)
+    init_db()
+
+    # Background daemon threads
+    threading.Thread(target=_retry_worker_loop, name="sc_retry_worker", daemon=True).start()
+    threading.Thread(target=_defrag_scheduler_loop, name="sc_defrag_sched", daemon=True).start()
+
+    try:
+        _HTTP_SERVER = ThreadingHTTPServer((host, port), SonarrCompanionHandler)
+    except OSError as exc:
+        LOGGER.error("Failed to bind http://%s:%d: %s", host, port, exc)
+        raise
+
+    url = f"http://{host}:{port}"
+    LOGGER.info("%s %s listening on %s", APP_NAME, APP_VERSION, url)
+    if open_browser and os.environ.get("SC_NO_BROWSER") != "1":
+        threading.Timer(0.6, _open_dashboard_tab, args=(url,)).start()
+    try:
+        _HTTP_SERVER.serve_forever()
+    except KeyboardInterrupt:
+        LOGGER.info("Shutdown requested via KeyboardInterrupt.")
+    finally:
+        LOGGER.info("Shutting down %s...", APP_NAME)
+        _SHUTDOWN_EVENT.set()
+        _HTTP_SERVER.server_close()
+        _JOB_EXECUTOR.shutdown(wait=False)
+        LOGGER.info("%s stopped cleanly.", APP_NAME)
+
+
+if __name__ == "__main__":
+    no_browser = "--no-browser" in sys.argv
+    start_server(open_browser=not no_browser)
