@@ -1,0 +1,1975 @@
+<!-- Author: Jaco Smit & Google Gemini -->
+<!-- Date: 2026-12-01 -->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Sonarr Companion</title>
+  <style>
+    :root {
+      --bg: #202020;
+      --surface: #262626;
+      --surface-alt: #2d2d2d;
+      --border: #3a3a3a;
+      --text: #e6e6e6;
+      --text-muted: #9e9e9e;
+      --accent: #35c5f4;
+      --accent-2: #5d9cec;
+      --warn: #f0ad4e;
+      --success: #27c24c;
+      --danger: #f05050;
+      --radius: 6px;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      font-size: 14px;
+      line-height: 1.45;
+    }
+    header {
+      background: #1b1b1b;
+      border-bottom: 1px solid var(--border);
+      padding: 12px 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .brand h1 {
+      margin: 0;
+      font-size: 18px;
+      font-weight: 600;
+      color: var(--accent);
+      letter-spacing: 0.3px;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      color: var(--text-muted);
+    }
+    .pill.ok { color: var(--success); border-color: rgba(39,194,76,0.45); background: rgba(39,194,76,0.1); }
+    .pill.warn { color: var(--warn); border-color: rgba(240,173,78,0.45); background: rgba(240,173,78,0.1); }
+    .pill.danger { color: var(--danger); border-color: rgba(240,80,80,0.45); background: rgba(240,80,80,0.1); }
+    .pill.info { color: var(--accent); border-color: rgba(53,197,244,0.45); background: rgba(53,197,244,0.1); }
+
+    .toolbar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    button, .btn {
+      background: var(--surface-alt);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 7px 12px;
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      transition: background 0.15s, border-color 0.15s;
+    }
+    button:hover { background: #363636; border-color: #555; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .btn-primary { background: var(--accent-2); border-color: var(--accent-2); color: #fff; }
+    .btn-primary:hover { background: #4a8be0; }
+    .btn-accent { background: var(--accent); border-color: var(--accent); color: #111; font-weight: 600; }
+    .btn-accent:hover { background: #26b4e3; }
+    .btn-success { background: var(--success); border-color: var(--success); color: #111; font-weight: 600; }
+    .btn-warn { background: var(--warn); border-color: var(--warn); color: #111; font-weight: 600; }
+    .btn-danger { background: var(--danger); border-color: var(--danger); color: #fff; }
+    .btn-sm { padding: 4px 8px; font-size: 12px; }
+
+    #progressBanner {
+      display: none;
+      background: #1d2b35;
+      border-bottom: 1px solid rgba(53,197,244,0.4);
+      padding: 8px 20px;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    #progressBanner.active { display: flex; }
+    .progress-track {
+      flex: 1;
+      max-width: 360px;
+      height: 8px;
+      background: #141414;
+      border-radius: 999px;
+      overflow: hidden;
+    }
+    .progress-fill {
+      height: 100%;
+      width: 0%;
+      background: linear-gradient(90deg, var(--accent-2), var(--accent));
+      transition: width 0.25s ease;
+    }
+
+    nav.tabs {
+      display: flex;
+      gap: 4px;
+      padding: 10px 20px 0;
+      border-bottom: 1px solid var(--border);
+      background: var(--surface);
+      overflow-x: auto;
+    }
+    nav.tabs button {
+      border: none;
+      border-bottom: 2px solid transparent;
+      border-radius: 0;
+      background: transparent;
+      padding: 10px 14px;
+      color: var(--text-muted);
+      font-weight: 600;
+    }
+    nav.tabs button:hover { color: var(--text); }
+    nav.tabs button.active {
+      color: var(--accent);
+      border-bottom-color: var(--accent);
+    }
+
+    main {
+      padding: 18px 20px 48px;
+      max-width: 1480px;
+      margin: 0 auto;
+    }
+    section.panel { display: none; }
+    section.panel.active { display: block; }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px 16px;
+      margin-bottom: 14px;
+    }
+    .card-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 10px;
+      flex-wrap: wrap;
+    }
+    .card-header h2, .card-header h3 {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 600;
+    }
+    .muted { color: var(--text-muted); font-size: 12px; }
+    .mono { font-family: Consolas, "Cascadia Code", monospace; font-size: 12px; word-break: break-all; }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+    }
+    th, td {
+      text-align: left;
+      padding: 8px 10px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+    th { color: var(--text-muted); font-weight: 600; font-size: 12px; text-transform: uppercase; }
+    tr:hover td { background: rgba(255,255,255,0.02); }
+
+    .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+    .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+    @media (max-width: 900px) { .grid-2, .grid-3 { grid-template-columns: 1fr; } }
+
+    .form-row { display: flex; flex-direction: column; gap: 4px; margin-bottom: 10px; }
+    .form-row label { font-size: 12px; color: var(--text-muted); font-weight: 600; }
+    input[type="text"], input[type="password"], input[type="number"], select, textarea {
+      background: #1a1a1a;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 7px 10px;
+      font-size: 13px;
+      width: 100%;
+    }
+    .input-group { display: flex; gap: 6px; align-items: center; }
+    .input-group input { flex: 1; }
+    .checkbox-row { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; cursor: pointer; }
+
+    dialog {
+      background: var(--surface);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0;
+      width: min(760px, 94vw);
+      max-height: 90vh;
+      box-shadow: 0 20px 60px rgba(0,0,0,0.65);
+    }
+    dialog::backdrop { background: rgba(0,0,0,0.72); }
+    dialog.modal-full {
+      width: 96vw;
+      height: 92vh;
+      max-width: none;
+      max-height: 92vh;
+    }
+    .modal-head {
+      padding: 14px 18px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      background: #1e1e1e;
+    }
+    .modal-head h3 { margin: 0; font-size: 16px; color: var(--accent); }
+    .modal-body {
+      padding: 16px 18px;
+      overflow-y: auto;
+      max-height: calc(90vh - 115px);
+    }
+    dialog.modal-full .modal-body {
+      max-height: calc(92vh - 115px);
+      height: calc(92vh - 115px);
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .modal-foot {
+      padding: 12px 18px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+      background: #1e1e1e;
+    }
+
+    .drive-pies {
+      margin-top: auto;
+      display: flex;
+      justify-content: flex-end;
+      gap: 12px;
+      flex-wrap: wrap;
+      padding-top: 10px;
+      border-top: 1px solid var(--border);
+    }
+    .pie-card {
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 8px 12px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .toast-container {
+      position: fixed;
+      bottom: 18px;
+      right: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      z-index: 9999;
+    }
+    .toast {
+      background: #1e1e1e;
+      border: 1px solid var(--border);
+      border-left: 4px solid var(--accent);
+      padding: 10px 14px;
+      border-radius: var(--radius);
+      min-width: 260px;
+      max-width: 420px;
+      box-shadow: 0 8px 24px rgba(0,0,0,0.5);
+    }
+    .toast.ok { border-left-color: var(--success); }
+    .toast.warn { border-left-color: var(--warn); }
+    .toast.err { border-left-color: var(--danger); }
+
+    footer {
+      border-top: 1px solid var(--border);
+      background: #1b1b1b;
+      padding: 10px 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      color: var(--text-muted);
+      position: fixed;
+      bottom: 0;
+      left: 0;
+      right: 0;
+    }
+    footer a { color: var(--accent); text-decoration: none; }
+    footer a:hover { text-decoration: underline; }
+    .empty-state { text-align: center; padding: 32px 16px; color: var(--text-muted); }
+    .folder-list { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 6px; }
+    .folder-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 8px 10px;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+    }
+    .folder-item.ignored { opacity: 0.6; border-style: dashed; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#35c5f4" stroke-width="2" aria-hidden="true">
+        <rect x="2" y="4" width="20" height="14" rx="2"></rect>
+        <path d="M8 21h8M12 18v3"></path>
+        <circle cx="12" cy="11" r="2.5"></circle>
+      </svg>
+      <h1>Sonarr Companion</h1>
+      <span id="versionBadge" class="pill info">v1.0.0</span>
+      <span id="sonarrStatusBadge" class="pill">Sonarr: Not synced</span>
+      <span id="adminBadge" class="pill">Standard User</span>
+    </div>
+    <div class="toolbar">
+      <button id="btnSyncSonarr" type="button" class="btn-primary">Sync Sonarr</button>
+      <button id="btnRunScan" type="button" class="btn-accent">Scan All Drives</button>
+      <button id="btnOpenDrives" type="button">Drives &amp; Folders</button>
+      <button id="btnOpenJobs" type="button">Job Queue <span id="jobCountBadge" class="pill">0</span></button>
+      <button id="btnOpenSettings" type="button">Settings</button>
+    </div>
+  </header>
+
+  <div id="progressBanner" role="status" aria-live="polite">
+    <div>
+      <strong id="progressLabel">Working...</strong>
+      <span id="progressMessage" class="muted"></span>
+    </div>
+    <div class="progress-track"><div id="progressFill" class="progress-fill"></div></div>
+    <span id="progressPct" class="mono">0%</span>
+    <button id="btnCancelActiveJob" type="button" class="btn-sm btn-danger">Cancel</button>
+  </div>
+
+  <nav class="tabs" role="tablist">
+    <button type="button" class="active" data-tab="duplicates">Duplicates <span id="tabDupCount" class="pill">0</span></button>
+    <button type="button" data-tab="intake">Intake Triage <span id="tabIntakeCount" class="pill">0</span></button>
+    <button type="button" data-tab="groups">Series Groupings</button>
+    <button type="button" data-tab="routing">Routing Flows</button>
+    <button type="button" data-tab="empty">Empty Pruning <span id="tabEmptyCount" class="pill">0</span></button>
+    <button type="button" data-tab="maintenance">Maintenance</button>
+    <button type="button" data-tab="quarantine">Quarantine</button>
+  </nav>
+
+  <main>
+    <!-- TAB 1: DUPLICATES -->
+    <section id="panel-duplicates" class="panel active">
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2>Smart Multi-Drive Episode Duplicate Eliminator</h2>
+            <div class="muted">Matches episodes by Sonarr TVDB/Series ID + SxxExx / Daily / Anime numbering and ranks stream quality via MediaInfo &amp; metadata.</div>
+          </div>
+          <div class="toolbar">
+            <button id="btnApproveAllDups" type="button" class="btn-success">Approve All</button>
+          </div>
+        </div>
+        <div id="duplicatesContainer"></div>
+      </div>
+    </section>
+
+    <!-- TAB 2: INTAKE TRIAGE -->
+    <section id="panel-intake" class="panel">
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2>Stranded Intake Triage (Single Episodes &amp; Season Packs)</h2>
+            <div class="muted">Routes stranded non-sample episodes and season packs into Sonarr's established Series/Season folder or your Default Staging Folder.</div>
+          </div>
+          <div class="toolbar">
+            <button id="btnRouteAllIntake" type="button" class="btn-success">Route All</button>
+          </div>
+        </div>
+        <div id="intakeContainer"></div>
+      </div>
+    </section>
+
+    <!-- TAB 3: SERIES GROUPINGS -->
+    <section id="panel-groups" class="panel">
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2>Series Groupings &amp; Root Folder Manager</h2>
+            <div class="muted">Organise TV series into logical root folders by Sonarr Tags, Networks/Genres, or Custom Series Groups.</div>
+          </div>
+          <div class="toolbar">
+            <label class="checkbox-row">
+              <input id="chkSkipZeroKb" type="checkbox" checked>
+              <span>Skip 0 KB / Unaired Series</span>
+            </label>
+            <button id="btnRefreshGroups" type="button">Refresh</button>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-header"><h3>Preset Parent Folder &amp; Quick Root Creation</h3></div>
+            <div class="form-row">
+              <label for="inpPresetParent">Preset Parent Folder</label>
+              <div class="input-group">
+                <input id="inpPresetParent" type="text" placeholder="e.g. D:\TV Libraries">
+                <button id="btnBrowsePresetParent" type="button">Browse</button>
+                <button id="btnSavePresetParent" type="button" class="btn-primary">Save</button>
+              </div>
+            </div>
+            <div class="form-row">
+              <label for="inpNewGroupFolder">Create &amp; Register New Root Folder under Preset Parent</label>
+              <div class="input-group">
+                <input id="inpNewGroupFolder" type="text" placeholder="e.g. Sci-Fi Universe">
+                <button id="btnCreateGroupFolder" type="button" class="btn-accent">+ Create Folder</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header"><h3>Create Custom Series Group</h3></div>
+            <div class="form-row">
+              <label for="inpGroupName">Group Name</label>
+              <input id="inpGroupName" type="text" placeholder="e.g. Star Trek Universe">
+            </div>
+            <div class="form-row">
+              <label for="selGroupTargetRoot">Target Root Folder</label>
+              <select id="selGroupTargetRoot"></select>
+            </div>
+            <button id="btnSaveCustomGroup" type="button" class="btn-primary">Save Custom Group</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h3>Unregistered Series Root Folders (Not in Sonarr)</h3>
+            <span class="muted">Discovered in Library Folders or under Preset Parent Folder</span>
+          </div>
+          <div id="unregisteredRootsList"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h3>Saved Custom Groups &amp; Sonarr Tag/Network/Genre Groups</h3>
+          </div>
+          <div id="customGroupsList"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h3>Series Inventory</h3>
+            <div class="toolbar">
+              <select id="selBulkMoveRoot" style="width:auto;"></select>
+              <button id="btnMoveSelectedSeries" type="button" class="btn-primary">Move Selected Series</button>
+              <label class="checkbox-row">
+                <input id="chkBulkDeleteExclude" type="checkbox">
+                <span>Add Exclusion</span>
+              </label>
+              <button id="btnBulkDeleteSeries" type="button" class="btn-danger">Bulk Delete</button>
+            </div>
+          </div>
+          <div id="seriesInventoryContainer"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: ROUTING FLOWS -->
+    <section id="panel-routing" class="panel">
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2>Routing Flows &amp; Priority Rules Engine</h2>
+            <div class="muted">Evaluate priority-ordered rules against your Sonarr library and queue safe cross-drive relocations.</div>
+          </div>
+          <div class="toolbar">
+            <button id="btnImportSonarrFilters" type="button">Import Sonarr Custom Filters</button>
+            <button id="btnPreviewRouting" type="button" class="btn-primary">Dry-Run Preview</button>
+            <button id="btnApplyRouting" type="button" class="btn-success">Queue Relocations</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header"><h3>Add / Edit Routing Rule</h3></div>
+          <div class="grid-3">
+            <div class="form-row">
+              <label for="inpRuleName">Rule Name</label>
+              <input id="inpRuleName" type="text" placeholder="e.g. Anime to Anime Root">
+            </div>
+            <div class="form-row">
+              <label for="selRuleTargetRoot">Target Root Folder</label>
+              <select id="selRuleTargetRoot"></select>
+            </div>
+            <div class="form-row">
+              <label for="selRuleSeriesType">Series Type</label>
+              <select id="selRuleSeriesType">
+                <option value="">Any</option>
+                <option value="standard">Standard</option>
+                <option value="anime">Anime</option>
+                <option value="daily">Daily</option>
+              </select>
+            </div>
+            <div class="form-row">
+              <label for="inpRuleTags">Tags (comma-separated)</label>
+              <input id="inpRuleTags" type="text" placeholder="e.g. 4k, kids">
+            </div>
+            <div class="form-row">
+              <label for="inpRuleGenres">Genres (comma-separated)</label>
+              <input id="inpRuleGenres" type="text" placeholder="e.g. Documentary, Animation">
+            </div>
+            <div class="form-row">
+              <label for="inpRuleNetwork">Network</label>
+              <input id="inpRuleNetwork" type="text" placeholder="e.g. HBO, BBC">
+            </div>
+            <div class="form-row">
+              <label for="selRuleStatus">Status</label>
+              <select id="selRuleStatus">
+                <option value="">Any</option>
+                <option value="continuing">Continuing</option>
+                <option value="ended">Ended</option>
+                <option value="upcoming">Upcoming</option>
+              </select>
+            </div>
+            <div class="form-row">
+              <label for="inpRuleKeywords">Title Keywords (comma-separated)</label>
+              <input id="inpRuleKeywords" type="text" placeholder="e.g. Star Trek, Marvel">
+            </div>
+            <div class="form-row">
+              <label for="inpRuleYearMin">Min / Max Year</label>
+              <div class="input-group">
+                <input id="inpRuleYearMin" type="number" placeholder="Min">
+                <input id="inpRuleYearMax" type="number" placeholder="Max">
+              </div>
+            </div>
+          </div>
+          <button id="btnSaveRoutingRule" type="button" class="btn-accent">Save Rule</button>
+        </div>
+
+        <div id="routingRulesContainer"></div>
+        <div id="routingPreviewContainer"></div>
+      </div>
+    </section>
+
+    <!-- TAB 5: EMPTY PRUNING -->
+    <section id="panel-empty" class="panel">
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2>Empty / No-Video Series &amp; Season Folder Pruning</h2>
+            <div class="muted">Reversibly quarantines leftover non-video files (.nfo, .jpg, .srt) before removing empty directories.</div>
+          </div>
+          <div class="toolbar">
+            <label class="checkbox-row">
+              <input id="chkIncludeSonarrTracked" type="checkbox">
+              <span>Include SONARR TRACKED in Bulk Prune</span>
+            </label>
+            <button id="btnBulkPruneEmpty" type="button" class="btn-warn">Bulk Prune Eligible</button>
+          </div>
+        </div>
+        <div id="emptyFoldersContainer"></div>
+      </div>
+    </section>
+
+    <!-- TAB 6: MAINTENANCE -->
+    <section id="panel-maintenance" class="panel">
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2>Library Maintenance — Spinning HDD Defragmentation</h2>
+            <div class="muted">Detects physical disk media types via Windows PowerShell and strictly skips SSDs and unverified drives.</div>
+          </div>
+          <div class="toolbar">
+            <button id="btnElevateAdmin" type="button" class="btn-warn">Restart as Administrator (UAC)</button>
+            <button id="btnRunDefrag" type="button" class="btn-primary">Run HDD Defrag Now</button>
+          </div>
+        </div>
+        <div class="grid-2">
+          <div class="form-row">
+            <label for="selDefragSchedule">Automated Defrag Schedule</label>
+            <select id="selDefragSchedule">
+              <option value="off">Off</option>
+              <option value="daily">Daily</option>
+              <option value="weekly">Weekly</option>
+              <option value="biweekly">Bi-Weekly</option>
+              <option value="monthly">Monthly</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label for="inpContigPath">Sysinternals contig64.exe Path (optional; falls back to defrag.exe)</label>
+            <div class="input-group">
+              <input id="inpContigPath" type="text" placeholder="Leave blank to auto-detect or use Windows defrag.exe">
+              <button id="btnSaveMaintenance" type="button" class="btn-primary">Save</button>
+            </div>
+          </div>
+        </div>
+        <div id="maintenanceDisksContainer"></div>
+      </div>
+    </section>
+
+    <!-- TAB 7: QUARANTINE -->
+    <section id="panel-quarantine" class="panel">
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2>Quarantine Manager</h2>
+            <div class="muted">Inspect, restore, or permanently purge quarantined duplicates, clutter, and pruned leftovers.</div>
+          </div>
+          <button id="btnRefreshQuarantine" type="button">Refresh</button>
+        </div>
+        <div id="quarantineContainer"></div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div>100% Local-First • Bound to <code>127.0.0.1:8086</code> • Zero Telemetry</div>
+    <div>
+      <button id="btnOpenAbout" type="button" class="btn-sm">About / Privacy</button>
+    </div>
+  </footer>
+
+  <!-- FULL-FRAME DRIVES & FOLDERS MODAL -->
+  <dialog id="dlgDrives" class="modal-full">
+    <div class="modal-head">
+      <h3>Library &amp; Download/Intake Drives Management</h3>
+      <button type="button" class="btn-sm" data-close-dialog="dlgDrives">Close</button>
+    </div>
+    <div class="modal-body">
+      <div id="missingPromptsArea"></div>
+      <div class="grid-2" style="flex:1; min-height:0;">
+        <div class="card" style="display:flex; flex-direction:column; overflow:auto; margin-bottom:0;">
+          <div class="card-header">
+            <h3>Established Library Folders</h3>
+            <button id="btnAddLibraryFolder" type="button" class="btn-sm btn-primary">+ Add Library Folder</button>
+          </div>
+          <ul id="libraryFoldersList" class="folder-list"></ul>
+        </div>
+        <div class="card" style="display:flex; flex-direction:column; overflow:auto; margin-bottom:0;">
+          <div class="card-header">
+            <h3>Download / Intake Folders</h3>
+            <button id="btnAddIntakeFolder" type="button" class="btn-sm btn-accent">+ Add Intake Folder</button>
+          </div>
+          <ul id="intakeFoldersList" class="folder-list"></ul>
+        </div>
+      </div>
+      <div id="drivePiesContainer" class="drive-pies"></div>
+    </div>
+    <div class="modal-foot">
+      <button type="button" data-close-dialog="dlgDrives">Done</button>
+    </div>
+  </dialog>
+
+  <!-- JOB QUEUE & RETRY SCHEDULE MODAL -->
+  <dialog id="dlgJobs">
+    <div class="modal-head">
+      <h3>Job Queue &amp; Locked Episode Retry Schedule</h3>
+      <button type="button" class="btn-sm" data-close-dialog="dlgJobs">Close</button>
+    </div>
+    <div class="modal-body">
+      <div class="toolbar" style="justify-content:space-between; margin-bottom:12px;">
+        <div class="toolbar">
+          <button id="btnToggleJobSort" type="button" class="btn-sm">Newest First ↓</button>
+          <label class="checkbox-row">
+            <input id="chkJobAutoClear" type="checkbox">
+            <span>Auto-clear completed</span>
+          </label>
+        </div>
+        <div class="toolbar">
+          <button id="btnCancelAllJobs" type="button" class="btn-sm btn-danger">Cancel All Active</button>
+          <button id="btnClearCompletedJobs" type="button" class="btn-sm">Clear Completed</button>
+        </div>
+      </div>
+      <div id="jobsListContainer"></div>
+      <hr style="border-color:var(--border); margin:16px 0;">
+      <h4 style="margin:0 0 8px; color:var(--warn);">Locked / Seeding Episode Retry Schedule</h4>
+      <div class="muted" style="margin-bottom:8px;">Background worker polls every 30s (checking due items every 60s) and executes moves automatically once locks and seeding clear.</div>
+      <div id="retryQueueContainer"></div>
+    </div>
+    <div class="modal-foot">
+      <button type="button" data-close-dialog="dlgJobs">Close</button>
+    </div>
+  </dialog>
+
+  <!-- SETTINGS MODAL -->
+  <dialog id="dlgSettings">
+    <div class="modal-head">
+      <h3>Settings</h3>
+      <button type="button" class="btn-sm" data-close-dialog="dlgSettings">Close</button>
+    </div>
+    <div class="modal-body">
+      <div class="card">
+        <div class="card-header"><h3>Sonarr v3/v4 API Connection</h3></div>
+        <div class="grid-2">
+          <div class="form-row">
+            <label for="inpSonarrUrl">Sonarr URL</label>
+            <input id="inpSonarrUrl" type="text" placeholder="http://127.0.0.1:8989">
+          </div>
+          <div class="form-row">
+            <label for="inpSonarrApiKey">API Key (DPAPI-encrypted at rest)</label>
+            <input id="inpSonarrApiKey" type="password" placeholder="Enter Sonarr API key">
+          </div>
+        </div>
+        <button id="btnTestSonarr" type="button" class="btn-sm btn-primary">Test Connection</button>
+      </div>
+
+      <div class="card">
+        <div class="card-header"><h3>Torrent Client Seeding Guard</h3></div>
+        <div class="grid-2">
+          <div class="form-row">
+            <label for="selTorrentClient">Client</label>
+            <select id="selTorrentClient">
+              <option value="none">Disabled</option>
+              <option value="qbittorrent">qBittorrent (WebUI API v2)</option>
+              <option value="transmission">Transmission (RPC)</option>
+              <option value="deluge">Deluge (Web JSON-RPC)</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label for="inpTorrentUrl">WebUI / RPC URL</label>
+            <input id="inpTorrentUrl" type="text" placeholder="http://127.0.0.1:8080">
+          </div>
+          <div class="form-row">
+            <label for="inpTorrentUser">Username</label>
+            <input id="inpTorrentUser" type="text" placeholder="Optional for Deluge">
+          </div>
+          <div class="form-row">
+            <label for="inpTorrentPass">Password (DPAPI-encrypted at rest)</label>
+            <input id="inpTorrentPass" type="password" placeholder="Torrent WebUI password">
+          </div>
+        </div>
+        <button id="btnTestTorrent" type="button" class="btn-sm btn-primary">Test Torrent Connection</button>
+      </div>
+
+      <div class="card">
+        <div class="card-header"><h3>Staging, Quarantine &amp; Thresholds</h3></div>
+        <div class="form-row">
+          <label for="inpStagingFolder">Default Staging Folder (for unmapped stranded series)</label>
+          <div class="input-group">
+            <input id="inpStagingFolder" type="text" placeholder="e.g. D:\TV Staging">
+            <button id="btnBrowseStaging" type="button">Browse</button>
+          </div>
+        </div>
+        <div class="grid-2">
+          <div class="form-row">
+            <label for="selQuarantineMode">Quarantine Mode</label>
+            <select id="selQuarantineMode">
+              <option value="recycle_bin">Windows Recycle Bin (send2trash)</option>
+              <option value="folder">Drive-Local _SonarrCompanion_Quarantine</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label for="inpMinEpisodeMb">Minimum Episode Size (MB)</label>
+            <input id="inpMinEpisodeMb" type="number" min="1" max="20000" value="45">
+          </div>
+        </div>
+        <label class="checkbox-row">
+          <input id="chkAutoRegister" type="checkbox">
+          <span>Auto-register unmapped series in Sonarr via lookup (searchForMissingEpisodes: false)</span>
+        </label>
+      </div>
+
+      <div class="card">
+        <div class="card-header"><h3>Opt-In Update Check</h3></div>
+        <div class="muted" style="margin-bottom:8px;">Sonarr Companion never phones home automatically. Click below to explicitly check GitHub for a newer release.</div>
+        <button id="btnCheckUpdate" type="button" class="btn-sm">Check GitHub Releases</button>
+        <span id="updateCheckResult" class="muted" style="margin-left:10px;"></span>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button type="button" data-close-dialog="dlgSettings">Cancel</button>
+      <button id="btnSaveSettings" type="button" class="btn-accent">Save Settings</button>
+    </div>
+  </dialog>
+  <!-- IN-APP NON-BLOCKING FOLDER BROWSER MODAL -->
+  <dialog id="dlgBrowser">
+    <div class="modal-head">
+      <h3>Select Folder</h3>
+      <button type="button" class="btn-sm" data-close-dialog="dlgBrowser">Close</button>
+    </div>
+    <div class="modal-body">
+      <div class="input-group" style="margin-bottom:10px;">
+        <button id="btnBrowseUp" type="button" class="btn-sm">↑ Up</button>
+        <input id="inpBrowsePath" type="text" readonly>
+        <button id="btnBrowseMkdir" type="button" class="btn-sm">+ New Folder</button>
+      </div>
+      <div id="browserEntriesContainer" style="max-height:360px; overflow-y:auto;"></div>
+    </div>
+    <div class="modal-foot">
+      <button type="button" data-close-dialog="dlgBrowser">Cancel</button>
+      <button id="btnBrowserSelect" type="button" class="btn-accent">Select This Folder</button>
+    </div>
+  </dialog>
+
+  <!-- ABOUT / PRIVACY MODAL -->
+  <dialog id="dlgAbout">
+    <div class="modal-head">
+      <h3>About Sonarr Companion &amp; Privacy Notice</h3>
+      <button type="button" class="btn-sm" data-close-dialog="dlgAbout">Close</button>
+    </div>
+    <div class="modal-body">
+      <p><strong>100% Local-First Execution:</strong> Sonarr Companion runs exclusively on your local machine (<code>127.0.0.1:8086</code>) with zero background telemetry, zero analytics, and zero external CDNs. It never opens or modifies Sonarr's own SQLite database — all communication uses Sonarr's official REST API (<code>/api/v3/*</code>).</p>
+      <p><strong>Secret Protection:</strong> Your Sonarr API key and torrent client password are encrypted at rest inside <code>sonarr_companion.db</code> using 64-bit Windows DPAPI (<code>CryptProtectData</code>), bound strictly to your current Windows user account.</p>
+      <p><strong>AI Assistance Notice:</strong> This application was developed by Jaco Smit with the assistance of Artificial Intelligence (Google Gemini).</p>
+      <p><strong>Support Development:</strong> If you find Sonarr Companion useful, you can support the author on <a href="https://ko-fi.com/mrdiealotza" target="_blank" rel="noopener noreferrer">Ko-fi (ko-fi.com/mrdiealotza)</a>.</p>
+    </div>
+    <div class="modal-foot">
+      <button type="button" data-close-dialog="dlgAbout">Close</button>
+    </div>
+  </dialog>
+
+  <div id="toastContainer" class="toast-container" aria-live="polite"></div>
+
+  <script>
+    "use strict";
+
+    const state = {
+      config: {},
+      scan: { duplicates: [], stranded: [], empty_folders: [], stats: {} },
+      drives: { library_folders: [], intake_folders: [], missing_prompts: [], missing_ignored: [], drives: [] },
+      groups: { custom_groups: [], tag_groups: [], network_groups: [], genre_groups: [], series: [], root_folders: [] },
+      routing: { rules: [], proposals: [] },
+      jobs: { jobs: [], retry_queue: [], sort_order: "newest", auto_clear: false, active_count: 0 },
+      browser: { currentPath: "", parentPath: "", onSelect: null },
+      importTimers: new Map()
+    };
+
+    const $ = (id) => document.getElementById(id);
+
+    function esc(s) {
+      return String(s == null ? "" : s)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    function fmtBytes(b) {
+      const n = Number(b || 0);
+      if (n >= 1024 ** 3) return (n / 1024 ** 3).toFixed(2) + " GB";
+      if (n >= 1024 ** 2) return (n / 1024 ** 2).toFixed(1) + " MB";
+      if (n >= 1024) return (n / 1024).toFixed(1) + " KB";
+      return n + " B";
+    }
+
+    function toast(msg, kind = "info") {
+      const el = document.createElement("div");
+      el.className = "toast " + kind;
+      el.textContent = msg;
+      $("toastContainer").appendChild(el);
+      setTimeout(() => el.remove(), 4500);
+    }
+
+    async function api(url, method = "GET", body = null) {
+      const opts = { method, headers: {} };
+      if (body !== null) {
+        opts.headers["Content-Type"] = "application/json";
+        opts.body = JSON.stringify(body);
+      }
+      const res = await fetch(url, opts);
+      let data = {};
+      try { data = await res.json(); } catch (_) {}
+      if (!res.ok) {
+        const err = new Error(data.error || ("HTTP " + res.status));
+        err.status = res.status;
+        err.data = data;
+        throw err;
+      }
+      return data;
+    }
+
+    // ---- Health & Polling ----
+    async function refreshHealth() {
+      try {
+        const h = await api("/api/health");
+        $("versionBadge").textContent = h.version;
+        $("sonarrStatusBadge").textContent = h.sonarr_synced_at
+          ? `Sonarr: ${h.sonarr_series_count} series`
+          : "Sonarr: Not synced";
+        $("sonarrStatusBadge").className = "pill " + (h.sonarr_synced_at ? "ok" : "warn");
+        $("adminBadge").textContent = h.is_admin ? "Administrator" : "Standard User";
+        $("adminBadge").className = "pill " + (h.is_admin ? "ok" : "warn");
+      } catch (_) {}
+    }
+
+    async function refreshJobs() {
+      try {
+        const data = await api("/api/jobs");
+        state.jobs = data;
+        $("jobCountBadge").textContent = String(data.active_count + (data.retry_queue ? data.retry_queue.length : 0));
+        $("btnToggleJobSort").textContent = data.sort_order === "oldest" ? "Oldest First ↑" : "Newest First ↓";
+        $("chkJobAutoClear").checked = Boolean(data.auto_clear);
+
+        const running = (data.jobs || []).find((j) => j.status === "running" || j.status === "queued");
+        const banner = $("progressBanner");
+        if (running) {
+          banner.classList.add("active");
+          $("progressLabel").textContent = running.label;
+          $("progressMessage").textContent = " — " + (running.message || "");
+          $("progressFill").style.width = Math.round(running.progress || 0) + "%";
+          $("progressPct").textContent = Math.round(running.progress || 0) + "%";
+          $("btnCancelActiveJob").dataset.jobId = running.id;
+        } else {
+          banner.classList.remove("active");
+          delete $("btnCancelActiveJob").dataset.jobId;
+        }
+        if ($("dlgJobs").open) renderJobsModal();
+      } catch (_) {}
+    }
+
+    // ---- Scan Results Rendering ----
+    async function refreshScanResults() {
+      try {
+        state.scan = await api("/api/scan/results");
+        $("tabDupCount").textContent = String((state.scan.duplicates || []).length);
+        $("tabIntakeCount").textContent = String((state.scan.stranded || []).length);
+        $("tabEmptyCount").textContent = String((state.scan.empty_folders || []).length + (state.scan.stale_season_folders || []).length);
+        renderDuplicates();
+        renderIntake();
+        renderEmptyFolders();
+      } catch (e) {
+        toast("Failed to load scan results: " + e.message, "err");
+      }
+    }
+
+    function renderDuplicates() {
+      const list = state.scan.duplicates || [];
+      const el = $("duplicatesContainer");
+      if (!list.length) {
+        el.innerHTML = '<div class="empty-state">No multi-drive episode duplicates detected. Click <strong>Scan All Drives</strong> to scan.</div>';
+        return;
+      }
+      let html = '<table><thead><tr><th>Series / Episode</th><th>Winner (Promote)</th><th>Inferior Duplicates (Quarantine)</th><th>Status</th><th>Action</th></tr></thead><tbody>';
+      for (const d of list) {
+        const badges = [];
+        if (d.any_seeding) badges.push('<span class="pill warn">SEEDING</span>');
+        if (d.any_locked) badges.push('<span class="pill danger">LOCKED</span>');
+        if (!badges.length) badges.push('<span class="pill ok">READY</span>');
+        const losersHtml = (d.losers || []).map((l) =>
+          `<div class="mono">${esc(l.filename)} <span class="pill">${esc(l.quality.quality_label)}</span> (${fmtBytes(l.size_bytes)})</div>`
+        ).join("");
+        html += `<tr>
+          <td><strong>${esc(d.series_title)}</strong><div class="pill info">${esc(d.episode_key)}</div></td>
+          <td>
+            <div class="mono">${esc(d.winner.filename)}</div>
+            <div class="muted">${esc(d.winner.quality.quality_label)} • Score ${d.winner.quality.score} • ${fmtBytes(d.winner.size_bytes)}</div>
+            <div class="muted mono">→ ${esc(d.target_path)}</div>
+          </td>
+          <td>${losersHtml}</td>
+          <td>${badges.join(" ")}</td>
+          <td><button type="button" class="btn-sm btn-success" data-approve-dup="${esc(d.id)}">Approve</button></td>
+        </tr>`;
+      }
+      html += "</tbody></table>";
+      el.innerHTML = html;
+    }
+
+    function renderIntake() {
+      const list = state.scan.stranded || [];
+      const el = $("intakeContainer");
+      if (!list.length) {
+        el.innerHTML = '<div class="empty-state">No stranded intake episodes or season packs detected.</div>';
+        return;
+      }
+      let html = '<table><thead><tr><th>Series / Pack</th><th>Type</th><th>Destination</th><th>Status</th><th>Action</th></tr></thead><tbody>';
+      for (const s of list) {
+        const badges = [];
+        if (s.any_seeding) badges.push('<span class="pill warn">SEEDING</span>');
+        if (s.any_locked) badges.push('<span class="pill danger">LOCKED</span>');
+        if (!badges.length) badges.push('<span class="pill ok">READY</span>');
+        const kindBadge = s.kind === "season_pack" ? '<span class="pill info">SEASON PACK</span>' : '<span class="pill">EPISODE</span>';
+        const destTxt = s.dest_series_dir ? esc(s.dest_series_dir) : '<span class="pill danger">Configure Default Staging Folder</span>';
+        html += `<tr>
+          <td><strong>${esc(s.title)}</strong><div class="muted">${esc(s.episode_summary)} • ${fmtBytes(s.total_bytes)}</div></td>
+          <td>${kindBadge}</td>
+          <td class="mono">${destTxt}</td>
+          <td>${badges.join(" ")}</td>
+          <td><button type="button" class="btn-sm btn-success" data-route-intake="${esc(s.id)}" ${s.dest_series_dir ? "" : "disabled"}>Route</button></td>
+        </tr>`;
+      }
+      html += "</tbody></table>";
+      el.innerHTML = html;
+    }
+
+    function renderEmptyFolders() {
+      const list = state.scan.empty_folders || [];
+      const staleWithVid = state.scan.stale_season_folders || [];
+      const el = $("emptyFoldersContainer");
+      let html = "";
+      if (!list.length && !staleWithVid.length) {
+        el.innerHTML = '<div class="empty-state">No empty, no-video, or stale/mismatched season folders found.</div>';
+        return;
+      }
+      if (list.length) {
+        html += '<table><thead><tr><th>Folder</th><th>Scope</th><th>Status</th><th>Leftover Files</th><th>Action</th></tr></thead><tbody>';
+        for (const f of list) {
+          const badgeCls = f.stale_season ? "danger" : (f.sonarr_tracked ? "warn" : "danger");
+          const detailHtml = f.detail ? `<div class="muted">${esc(f.detail)}</div>` : "";
+          html += `<tr>
+            <td><strong>${esc(f.name)}</strong><div class="muted mono">${esc(f.path)}</div>${detailHtml}</td>
+            <td>${esc(f.scope)}</td>
+            <td><span class="pill ${badgeCls}">${esc(f.badge)}</span></td>
+            <td>${f.leftover_count}</td>
+            <td><button type="button" class="btn-sm btn-warn" data-prune-folder="${esc(f.path)}" data-tracked="${f.sonarr_tracked ? "1" : "0"}">Prune</button></td>
+          </tr>`;
+        }
+        html += "</tbody></table>";
+      } else {
+        html += '<div class="muted" style="margin-bottom:12px;">No empty/no-video folders to prune.</div>';
+      }
+      if (staleWithVid.length) {
+        html += '<div class="card" style="margin-top:14px; border-color:var(--warn);">';
+        html += '<div class="card-header"><h3>Stale / Differently Named Season Folders (Contains Video)</h3></div>';
+        html += '<div class="muted" style="margin-bottom:8px;">Checked contents against Sonarr\'s real season folders. Missing episodes can be moved &amp; renamed automatically before pruning.</div>';
+        html += '<table><thead><tr><th>Series / Folder</th><th>Missing Episodes to Rescue</th><th>Expected by Sonarr</th><th>Action</th></tr></thead><tbody>';
+        for (const s of staleWithVid) {
+          const missList = (s.missing_episodes || []).map((ep) =>
+            `<div class="mono"><span class="pill info">${esc(ep.episode_key)}</span> ${esc(ep.filename)} → <strong>${esc(ep.target_season)}\\${esc(ep.target_path.split("\\").pop())}</strong></div>`
+          ).join("");
+          const dupNote = s.duplicate_count > 0
+            ? `<div class="muted" style="margin-top:4px;">${s.duplicate_count} duplicate video(s) already exist in real season folders (resolve via Duplicates tab).</div>`
+            : "";
+          const summaryHtml = missList || '<span class="muted">All videos already exist in real season folders (duplicates only).</span>';
+          let actionBtn = '<span class="pill warn">Resolve Duplicates First</span>';
+          if (s.missing_count > 0 && s.duplicate_count === 0) {
+            actionBtn = `<button type="button" class="btn-sm btn-success" data-rescue-stale="${esc(s.id)}" data-prune-after="1">Move &amp; Prune (${s.missing_count})</button>`;
+          } else if (s.missing_count > 0) {
+            actionBtn = `<button type="button" class="btn-sm btn-primary" data-rescue-stale="${esc(s.id)}" data-prune-after="0">Move Missing (${s.missing_count})</button>`;
+          }
+          html += `<tr>
+            <td><strong>${esc(s.name)}</strong><div class="muted mono">${esc(s.path)}</div><span class="pill warn">${esc(s.badge)}</span></td>
+            <td>${summaryHtml}${dupNote}</td>
+            <td class="mono">${esc(s.expected_seasons)}</td>
+            <td>${actionBtn}</td>
+          </tr>`;
+        }
+        html += "</tbody></table></div>";
+      }
+      el.innerHTML = html;
+    }
+
+    // ---- Drives & Folders Modal ----
+    function buildPieSvg(usedPct) {
+      const r = 18;
+      const c = 2 * Math.PI * r;
+      const dash = (Math.min(100, Math.max(0, usedPct)) / 100) * c;
+      const color = usedPct > 90 ? "#f05050" : usedPct > 75 ? "#f0ad4e" : "#35c5f4";
+      return `<svg width="44" height="44" viewBox="0 0 44 44" aria-hidden="true">
+        <circle cx="22" cy="22" r="${r}" fill="none" stroke="#1b1b1b" stroke-width="6"></circle>
+        <circle cx="22" cy="22" r="${r}" fill="none" stroke="${color}" stroke-width="6"
+          stroke-dasharray="${dash.toFixed(1)} ${c.toFixed(1)}" transform="rotate(-90 22 22)"></circle>
+      </svg>`;
+    }
+
+    async function refreshDrives() {
+      state.drives = await api("/api/drives/overview");
+      renderDrivesModal();
+    }
+
+    function renderDrivesModal() {
+      const d = state.drives;
+      // Missing on online drive prompts
+      const mpArea = $("missingPromptsArea");
+      if ((d.missing_prompts || []).length || (d.missing_ignored || []).length) {
+        let mh = '<div class="card" style="margin-bottom:0; border-color:var(--warn);"><strong>Missing Folders on Online Drives</strong><div style="margin-top:8px; display:flex; flex-direction:column; gap:6px;">';
+        for (const m of (d.missing_prompts || [])) {
+          mh += `<div class="folder-item">
+            <span class="mono">${esc(m.path)}</span>
+            <div class="toolbar">
+              <button type="button" class="btn-sm btn-success" data-missing-action="recreate" data-missing-path="${esc(m.path)}">Recreate</button>
+              <button type="button" class="btn-sm" data-missing-action="ignore" data-missing-path="${esc(m.path)}">Ignore</button>
+            </div>
+          </div>`;
+        }
+        for (const ig of (d.missing_ignored || [])) {
+          mh += `<div class="folder-item ignored">
+            <span class="mono">${esc(ig.path)} <span class="pill">Ignored</span></span>
+            <button type="button" class="btn-sm" data-missing-action="restore" data-missing-path="${esc(ig.path)}">Restore Alert</button>
+          </div>`;
+        }
+        mh += "</div></div>";
+        mpArea.innerHTML = mh;
+      } else {
+        mpArea.innerHTML = "";
+      }
+
+      // Library Folders
+      const libUl = $("libraryFoldersList");
+      libUl.innerHTML = (d.library_folders || []).map((f) => {
+        const statusPill = !f.drive_online
+          ? '<span class="pill danger">OFFLINE</span>'
+          : f.exists ? `<span class="pill ok">${f.free_gb} GB free</span>` : '<span class="pill warn">MISSING</span>';
+        const countdown = state.importTimers.get(f.path);
+        const importBtn = countdown
+          ? `<button type="button" class="btn-sm btn-warn" data-cancel-import="${esc(f.path)}">Cancel (${countdown.remaining}s)</button>`
+          : `<button type="button" class="btn-sm" data-start-import="${esc(f.path)}">Import Folder →</button>`;
+        return `<li class="folder-item ${f.ignored ? "ignored" : ""}">
+          <div>
+            <div class="mono">${esc(f.path)}</div>
+            <div style="margin-top:4px; display:flex; gap:6px;">${statusPill} ${f.ignored ? '<span class="pill warn">IGNORED</span>' : '<span class="pill info">ACTIVE</span>'}</div>
+          </div>
+          <div class="toolbar">
+            <button type="button" class="btn-sm" data-toggle-ignore="${esc(f.path)}">${f.ignored ? "Activate" : "Ignore"}</button>
+            ${importBtn}
+            <button type="button" class="btn-sm btn-danger" data-remove-folder="library" data-folder-path="${esc(f.path)}">✕</button>
+          </div>
+        </li>`;
+      }).join("") || '<li class="empty-state">No library folders configured.</li>';
+
+      // Intake Folders
+      const inUl = $("intakeFoldersList");
+      inUl.innerHTML = (d.intake_folders || []).map((f) => {
+        const statusPill = !f.drive_online
+          ? '<span class="pill danger">OFFLINE</span>'
+          : f.exists ? `<span class="pill ok">${f.free_gb} GB free</span>` : '<span class="pill warn">MISSING</span>';
+        return `<li class="folder-item ${f.ignored ? "ignored" : ""}">
+          <div>
+            <div class="mono">${esc(f.path)}</div>
+            <div style="margin-top:4px; display:flex; gap:6px;">${statusPill} ${f.ignored ? '<span class="pill warn">IGNORED</span>' : '<span class="pill info">ACTIVE</span>'}</div>
+          </div>
+          <div class="toolbar">
+            <button type="button" class="btn-sm" data-toggle-ignore="${esc(f.path)}">${f.ignored ? "Activate" : "Ignore"}</button>
+            <button type="button" class="btn-sm btn-danger" data-remove-folder="intake" data-folder-path="${esc(f.path)}">✕</button>
+          </div>
+        </li>`;
+      }).join("") || '<li class="empty-state">No download/intake folders configured.</li>';
+
+      // Bottom-right Drive Storage Pie Charts
+      $("drivePiesContainer").innerHTML = (d.drives || []).map((dr) => `
+        <div class="pie-card">
+          ${buildPieSvg(dr.used_pct)}
+          <div>
+            <strong>${esc(dr.letter)}:</strong> <span class="muted">${dr.used_pct}%</span>
+            <div class="muted">${dr.free_gb} / ${dr.total_gb} GB free</div>
+          </div>
+        </div>
+      `).join("");
+    }
+
+    function startImportCountdown(path) {
+      if (state.importTimers.has(path)) return;
+      const entry = { remaining: 5, timerId: null };
+      entry.timerId = setInterval(async () => {
+        entry.remaining -= 1;
+        if (entry.remaining <= 0) {
+          clearInterval(entry.timerId);
+          state.importTimers.delete(path);
+          try {
+            state.drives = await api("/api/drives/move_to_intake", "POST", { path });
+            toast("Moved folder to Download / Intake.", "ok");
+            renderDrivesModal();
+          } catch (e) {
+            toast(e.message, "err");
+          }
+        } else {
+          renderDrivesModal();
+        }
+      }, 1000);
+      state.importTimers.set(path, entry);
+      renderDrivesModal();
+    }
+
+    function cancelImportCountdown(path) {
+      const entry = state.importTimers.get(path);
+      if (entry) {
+        clearInterval(entry.timerId);
+        state.importTimers.delete(path);
+        renderDrivesModal();
+      }
+    }
+
+    // ---- Series Groupings ----
+    async function refreshSeriesGroups() {
+      try {
+        state.groups = await api("/api/series_groups");
+        $("inpPresetParent").value = state.groups.preset_parent || "";
+        $("chkSkipZeroKb").checked = Boolean(state.groups.skip_zero_kb_series);
+
+        const rootOpts = ['<option value="">-- Select Target Root --</option>']
+          .concat((state.groups.root_folders || []).map((r) => `<option value="${esc(r)}">${esc(r)}</option>`))
+          .join("");
+        $("selGroupTargetRoot").innerHTML = rootOpts;
+        $("selBulkMoveRoot").innerHTML = rootOpts;
+        $("selRuleTargetRoot").innerHTML = rootOpts;
+
+        // Unregistered root folders not in Sonarr database
+        const unreg = state.groups.unregistered_root_folders || [];
+        $("unregisteredRootsList").innerHTML = unreg.length
+          ? unreg.map((u) => `
+              <div class="folder-item" style="margin-bottom:6px;">
+                <div>
+                  <strong class="mono">${esc(u.path)}</strong>
+                  <div class="muted">${esc(u.source)} • ${u.subfolder_count} series subfolder(s)</div>
+                </div>
+                <button type="button" class="btn-sm btn-accent" data-import-root="${esc(u.path)}">Import to Sonarr</button>
+              </div>
+            `).join("")
+          : '<div class="muted">All discovered series root folders are registered in Sonarr.</div>';
+
+        // Custom groups
+        const cgHtml = (state.groups.custom_groups || []).map((g) => `
+          <div class="folder-item" style="margin-bottom:6px;">
+            <div>
+              <strong>${esc(g.name)}</strong> <span class="pill info">${esc(g.group_type)}</span>
+              <div class="muted mono">Target: ${esc(g.target_root || "Unassigned")} • ${(g.series_ids || []).length} series</div>
+            </div>
+            <div class="toolbar">
+              <button type="button" class="btn-sm btn-danger" data-del-group="${esc(g.id)}">Delete</button>
+            </div>
+          </div>
+        `).join("") || '<div class="muted">No custom series groups yet.</div>';
+        $("customGroupsList").innerHTML = cgHtml;
+
+        // Series inventory table
+        const series = state.groups.series || [];
+        if (!series.length) {
+          $("seriesInventoryContainer").innerHTML = '<div class="empty-state">No series loaded. Click <strong>Sync Sonarr</strong> first.</div>';
+          return;
+        }
+        let sh = '<table><thead><tr><th><input id="chkSelectAllSeries" type="checkbox"></th><th>Series</th><th>Root / Path</th><th>Type / Status</th><th>Size</th><th>Override</th></tr></thead><tbody>';
+        for (const s of series) {
+          sh += `<tr>
+            <td><input type="checkbox" class="chk-series" value="${s.id}"></td>
+            <td><strong>${esc(s.title)}</strong> ${s.year ? "(" + s.year + ")" : ""}<div class="muted">${esc((s.genres || []).slice(0, 3).join(", "))} ${s.network ? "• " + esc(s.network) : ""}</div></td>
+            <td class="mono">${esc(s.path)}</td>
+            <td><span class="pill">${esc(s.seriesType)}</span> <span class="pill">${esc(s.status)}</span></td>
+            <td>${fmtBytes(s.sizeOnDisk)}</td>
+            <td><button type="button" class="btn-sm" data-ignore-series="${s.id}" data-ignore-action="${s.ignored ? "restore" : "ignore"}" data-series-title="${esc(s.title)}" data-series-path="${esc(s.path)}">${s.ignored ? "Restore" : "Ignore"}</button></td>
+          </tr>`;
+        }
+        sh += "</tbody></table>";
+        $("seriesInventoryContainer").innerHTML = sh;
+      } catch (e) {
+        toast("Series groups load error: " + e.message, "err");
+      }
+    }
+
+    // ---- Routing Flows ----
+    async function refreshRouting() {
+      try {
+        const data = await api("/api/routing/rules");
+        state.routing.rules = data.rules || [];
+        const rootOpts = ['<option value="">-- Select Target Root --</option>']
+          .concat((data.root_folders || []).map((r) => `<option value="${esc(r)}">${esc(r)}</option>`))
+          .join("");
+        $("selRuleTargetRoot").innerHTML = rootOpts;
+        renderRoutingRules();
+      } catch (e) {
+        toast("Routing load error: " + e.message, "err");
+      }
+    }
+
+    function renderRoutingRules() {
+      const rules = state.routing.rules || [];
+      const el = $("routingRulesContainer");
+      if (!rules.length) {
+        el.innerHTML = '<div class="empty-state">No routing rules defined. Add a rule above or import Sonarr Custom Filters.</div>';
+        return;
+      }
+      let html = '<table><thead><tr><th>Priority</th><th>Rule</th><th>Criteria</th><th>Target Root</th><th>Enabled</th><th>Actions</th></tr></thead><tbody>';
+      for (const r of rules) {
+        html += `<tr>
+          <td>
+            <button type="button" class="btn-sm" data-reorder-rule="${esc(r.id)}" data-dir="up">↑</button>
+            <button type="button" class="btn-sm" data-reorder-rule="${esc(r.id)}" data-dir="down">↓</button>
+          </td>
+          <td><strong>${esc(r.name)}</strong></td>
+          <td class="mono">${esc(JSON.stringify(r.criteria))}</td>
+          <td class="mono">${esc(r.target_root || "Not set")}</td>
+          <td><span class="pill ${r.enabled ? "ok" : "warn"}">${r.enabled ? "ON" : "OFF"}</span></td>
+          <td><button type="button" class="btn-sm btn-danger" data-del-rule="${esc(r.id)}">Delete</button></td>
+        </tr>`;
+      }
+      html += "</tbody></table>";
+      el.innerHTML = html;
+    }
+
+    function renderRoutingPreview(proposals) {
+      state.routing.proposals = proposals || [];
+      const el = $("routingPreviewContainer");
+      if (!proposals.length) {
+        el.innerHTML = '<div class="card" style="margin-top:12px;">Dry-Run Preview: No series require relocation.</div>';
+        return;
+      }
+      let html = '<div class="card" style="margin-top:12px;"><h3>Dry-Run Preview (' + proposals.length + ' series)</h3><table><thead><tr><th>Series</th><th>Matched Rule</th><th>Current Root</th><th>Target Root</th></tr></thead><tbody>';
+      for (const p of proposals) {
+        html += `<tr><td><strong>${esc(p.title)}</strong></td><td>${esc(p.rule_name)}</td><td class="mono">${esc(p.current_root)}</td><td class="mono">${esc(p.target_root)}</td></tr>`;
+      }
+      html += "</tbody></table></div>";
+      el.innerHTML = html;
+    }
+
+    // ---- Maintenance ----
+    async function refreshMaintenance() {
+      try {
+        const m = await api("/api/maintenance/status");
+        $("selDefragSchedule").value = m.defrag_schedule || "off";
+        $("inpContigPath").value = m.defrag_contig_path || "";
+        const disks = m.disks || [];
+        if (!disks.length) {
+          $("maintenanceDisksContainer").innerHTML = '<div class="empty-state">No physical disk telemetry available.</div>';
+          return;
+        }
+        let html = '<table><thead><tr><th>Drive</th><th>Device</th><th>Media Type</th><th>Bus</th><th>Defrag Eligibility</th></tr></thead><tbody>';
+        for (const dk of disks) {
+          const pill = dk.defrag_eligible
+            ? '<span class="pill ok">ELIGIBLE (HDD)</span>'
+            : '<span class="pill warn">SKIPPED (' + esc(dk.media_type) + ')</span>';
+          html += `<tr><td><strong>${esc(dk.drive_letter)}:\\</strong></td><td>${esc(dk.friendly_name)}</td><td>${esc(dk.media_type)}</td><td>${esc(dk.bus_type)}</td><td>${pill}</td></tr>`;
+        }
+        html += "</tbody></table>";
+        $("maintenanceDisksContainer").innerHTML = html;
+      } catch (e) {
+        toast("Maintenance status error: " + e.message, "err");
+      }
+    }
+
+    // ---- Quarantine ----
+    async function refreshQuarantine() {
+      try {
+        const q = await api("/api/quarantine");
+        const items = q.items || [];
+        const el = $("quarantineContainer");
+        if (!items.length) {
+          el.innerHTML = '<div class="empty-state">Quarantine log is empty.</div>';
+          return;
+        }
+        let html = '<table><thead><tr><th>Original Path</th><th>Location</th><th>Size</th><th>Reason</th><th>Actions</th></tr></thead><tbody>';
+        for (const it of items) {
+          html += `<tr>
+            <td class="mono">${esc(it.original_path)}</td>
+            <td class="mono">${esc(it.quarantine_path)}</td>
+            <td>${fmtBytes(it.size_bytes)}</td>
+            <td>${esc(it.reason)}</td>
+            <td class="toolbar">
+              ${it.exists_on_disk ? `<button type="button" class="btn-sm btn-primary" data-restore-q="${esc(it.id)}">Restore</button>` : ""}
+              <button type="button" class="btn-sm btn-danger" data-purge-q="${esc(it.id)}">Purge</button>
+            </td>
+          </tr>`;
+        }
+        html += "</tbody></table>";
+        el.innerHTML = html;
+      } catch (e) {
+        toast("Quarantine load error: " + e.message, "err");
+      }
+    }
+
+    // ---- Jobs & Retry Modal ----
+    function renderJobsModal() {
+      const jobs = state.jobs.jobs || [];
+      $("jobsListContainer").innerHTML = jobs.length
+        ? '<table><thead><tr><th>Job</th><th>Status</th><th>Progress</th><th>Message</th><th>Action</th></tr></thead><tbody>' +
+          jobs.map((j) => {
+            const cls = j.status === "completed" ? "ok" : j.status === "failed" ? "danger" : (j.status === "deferred" || j.status === "cancelled") ? "warn" : "info";
+            const canCancel = j.status === "queued" || j.status === "running";
+            const act = canCancel ? `<button type="button" class="btn-sm btn-danger" data-cancel-job="${esc(j.id)}">Cancel</button>` : "";
+            return `<tr><td><strong>${esc(j.label)}</strong></td><td><span class="pill ${cls}">${esc(j.status)}</span></td><td>${Math.round(j.progress || 0)}%</td><td class="muted">${esc(j.message)}</td><td>${act}</td></tr>`;
+          }).join("") + "</tbody></table>"
+        : '<div class="empty-state">No jobs in queue.</div>';
+
+      const retries = state.jobs.retry_queue || [];
+      $("retryQueueContainer").innerHTML = retries.length
+        ? '<table><thead><tr><th>Item</th><th>Reason</th><th>Attempts</th><th>Actions</th></tr></thead><tbody>' +
+          retries.map((r) => `<tr>
+            <td><strong>${esc(r.label)}</strong></td>
+            <td class="muted">${esc(r.last_error || r.reason)}</td>
+            <td>${r.attempts}</td>
+            <td class="toolbar">
+              <button type="button" class="btn-sm btn-primary" data-retry-now="${esc(r.id)}">Retry Now</button>
+              <button type="button" class="btn-sm btn-danger" data-cancel-retry="${esc(r.id)}">Cancel</button>
+            </td>
+          </tr>`).join("") + "</tbody></table>"
+        : '<div class="muted">No locked or seeding episodes awaiting retry.</div>';
+    }
+
+    // ---- In-App Non-Blocking Folder Browser ----
+    async function openFolderBrowser(startPath, onSelect) {
+      state.browser.onSelect = onSelect;
+      $("dlgBrowser").showModal();
+      await loadBrowsePath(startPath || "");
+    }
+
+    async function loadBrowsePath(path) {
+      $("browserEntriesContainer").innerHTML = '<div class="muted">Loading...</div>';
+      try {
+        const res = await api("/api/browse_dir", "POST", { path });
+        state.browser.currentPath = res.current_path || "";
+        state.browser.parentPath = res.parent_path || "";
+        $("inpBrowsePath").value = state.browser.currentPath || "Drives";
+        const items = state.browser.currentPath
+          ? (res.entries || []).map((e) => ({ name: e.name, path: e.path }))
+          : (res.drives || []).map((d) => ({ name: `${d.letter}:\\ (${d.free_gb} GB free)`, path: d.path }));
+        $("browserEntriesContainer").innerHTML = items.length
+          ? '<ul class="folder-list">' + items.map((it) =>
+              `<li class="folder-item"><button type="button" class="btn-sm" style="width:100%; justify-content:flex-start;" data-browse-into="${esc(it.path)}">📁 ${esc(it.name)}</button></li>`
+            ).join("") + "</ul>"
+          : '<div class="muted">No subfolders found.</div>';
+      } catch (e) {
+        $("browserEntriesContainer").innerHTML = `<div class="pill danger">${esc(e.message)}</div>`;
+      }
+    }
+
+    // ---- Settings ----
+    async function loadSettingsIntoModal() {
+      state.config = await api("/api/config");
+      const c = state.config;
+      $("inpSonarrUrl").value = c.sonarr_url || "";
+      $("inpSonarrApiKey").value = c.sonarr_api_key || "";
+      $("selTorrentClient").value = c.torrent_client || "none";
+      $("inpTorrentUrl").value = c.torrent_url || "";
+      $("inpTorrentUser").value = c.torrent_username || "";
+      $("inpTorrentPass").value = c.torrent_password || "";
+      $("inpStagingFolder").value = c.default_staging_folder || "";
+      $("selQuarantineMode").value = c.quarantine_mode || "recycle_bin";
+      $("inpMinEpisodeMb").value = c.min_episode_mb || 45;
+      $("chkAutoRegister").checked = Boolean(c.auto_register_unmapped);
+      $("updateCheckResult").textContent = "";
+    }
+
+    // ---- Event Wiring (Zero Inline Handlers) ----
+    document.addEventListener("DOMContentLoaded", () => {
+      // Tab switching
+      document.querySelector("nav.tabs").addEventListener("click", (e) => {
+        const btn = e.target.closest("button[data-tab]");
+        if (!btn) return;
+        document.querySelectorAll("nav.tabs button").forEach((b) => b.classList.remove("active"));
+        document.querySelectorAll("section.panel").forEach((p) => p.classList.remove("active"));
+        btn.classList.add("active");
+        const tab = btn.dataset.tab;
+        $("panel-" + tab).classList.add("active");
+        if (tab === "groups") refreshSeriesGroups();
+        if (tab === "routing") refreshRouting();
+        if (tab === "maintenance") refreshMaintenance();
+        if (tab === "quarantine") refreshQuarantine();
+      });
+
+      // Generic dialog close buttons
+      document.addEventListener("click", (e) => {
+        const closeBtn = e.target.closest("[data-close-dialog]");
+        if (closeBtn) {
+          const dlg = $(closeBtn.dataset.closeDialog);
+          if (dlg && dlg.open) dlg.close();
+        }
+      });
+
+      // Header buttons
+      $("btnSyncSonarr").addEventListener("click", async () => {
+        try {
+          const r = await api("/api/sonarr/sync", "POST", {});
+          toast(`Synced Sonarr ${r.version}: ${r.series_count} series, ${r.root_folder_count} root folders.`, "ok");
+          refreshHealth();
+          refreshSeriesGroups();
+        } catch (e) { toast(e.message, "err"); }
+      });
+
+      $("btnRunScan").addEventListener("click", async () => {
+        try {
+          await api("/api/scan", "POST", {});
+          toast("Multi-drive scan queued.", "info");
+          refreshJobs();
+        } catch (e) { toast(e.message, "err"); }
+      });
+
+      $("btnOpenDrives").addEventListener("click", async () => {
+        await refreshDrives();
+        $("dlgDrives").showModal();
+      });
+
+      $("btnOpenJobs").addEventListener("click", async () => {
+        await refreshJobs();
+        renderJobsModal();
+        $("dlgJobs").showModal();
+      });
+
+      $("btnOpenSettings").addEventListener("click", async () => {
+        await loadSettingsIntoModal();
+        $("dlgSettings").showModal();
+      });
+
+      $("btnOpenAbout").addEventListener("click", () => $("dlgAbout").showModal());
+
+      // Duplicates actions
+      $("btnApproveAllDups").addEventListener("click", async () => {
+        try {
+          const r = await api("/api/duplicates/approve_all", "POST", {});
+          toast(`Queued ${r.queued} swap(s), deferred ${r.deferred} locked/seeding item(s) to retry schedule.`, "ok");
+          refreshJobs();
+        } catch (e) { toast(e.message, "err"); }
+      });
+
+      $("duplicatesContainer").addEventListener("click", async (e) => {
+        const btn = e.target.closest("[data-approve-dup]");
+        if (!btn) return;
+        try {
+          const r = await api("/api/duplicates/approve", "POST", { id: btn.dataset.approveDup });
+          toast(r.deferred ? "Locked/seeding: added to persistent Retry Schedule." : "Duplicate swap queued.", r.deferred ? "warn" : "ok");
+          refreshJobs();
+        } catch (err) { toast(err.message, "err"); }
+      });
+
+      // Intake actions
+      $("btnRouteAllIntake").addEventListener("click", async () => {
+        try {
+          const r = await api("/api/intake/route_all", "POST", {});
+          toast(`Queued ${r.queued} route(s), deferred ${r.deferred} locked/seeding item(s).`, "ok");
+          refreshJobs();
+        } catch (e) { toast(e.message, "err"); }
+      });
+
+      $("intakeContainer").addEventListener("click", async (e) => {
+        const btn = e.target.closest("[data-route-intake]");
+        if (!btn) return;
+        try {
+          const r = await api("/api/intake/route", "POST", { id: btn.dataset.routeIntake });
+          toast(r.deferred ? "Locked/seeding: added to persistent Retry Schedule." : "Intake route queued.", r.deferred ? "warn" : "ok");
+          refreshJobs();
+        } catch (err) { toast(err.message, "err"); }
+      });
+
+      // Empty folder pruning & stale season rescue
+      $("emptyFoldersContainer").addEventListener("click", async (e) => {
+        const rescueBtn = e.target.closest("[data-rescue-stale]");
+        if (rescueBtn) {
+          const pruneAfter = rescueBtn.dataset.pruneAfter === "1";
+          try {
+            await api("/api/stale_seasons/rescue_and_prune", "POST", {
+              id: rescueBtn.dataset.rescueStale,
+              prune_after: pruneAfter
+            });
+            toast(pruneAfter ? "Rescue, rename & prune job queued." : "Rescue & rename job queued.", "ok");
+            refreshJobs();
+          } catch (err) { toast(err.message, "err"); }
+          return;
+        }
+        const btn = e.target.closest("[data-prune-folder]");
+        if (!btn) return;
+        const tracked = btn.dataset.tracked === "1";
+        if (tracked && !confirm("This folder is tracked by Sonarr. Prune it anyway?")) return;
+        try {
+          await api("/api/empty_folders/prune", "POST", { paths: [btn.dataset.pruneFolder], include_tracked: tracked });
+          toast("Prune job queued.", "ok");
+          refreshJobs();
+        } catch (err) { toast(err.message, "err"); }
+      });
+
+      $("btnBulkPruneEmpty").addEventListener("click", async () => {
+        const inc = $("chkIncludeSonarrTracked").checked;
+        const paths = (state.scan.empty_folders || []).filter((f) => inc || !f.sonarr_tracked).map((f) => f.path);
+        if (!paths.length) { toast("No eligible folders to prune.", "warn"); return; }
+        try {
+          await api("/api/empty_folders/prune", "POST", { paths, include_tracked: inc });
+          toast(`Queued pruning for ${paths.length} folder(s).`, "ok");
+          refreshJobs();
+        } catch (err) { toast(err.message, "err"); }
+      });
+
+      // Drives modal actions
+      $("btnAddLibraryFolder").addEventListener("click", () => {
+        openFolderBrowser("", async (picked) => {
+          const cfg = await api("/api/config");
+          const libs = Array.isArray(cfg.library_folders) ? cfg.library_folders.slice() : [];
+          libs.push(picked);
+          await api("/api/config", "POST", { library_folders: libs });
+          await refreshDrives();
+        });
+      });
+
+      $("btnAddIntakeFolder").addEventListener("click", () => {
+        openFolderBrowser("", async (picked) => {
+          const cfg = await api("/api/config");
+          const ins = Array.isArray(cfg.intake_folders) ? cfg.intake_folders.slice() : [];
+          ins.push(picked);
+          await api("/api/config", "POST", { intake_folders: ins });
+          await refreshDrives();
+        });
+      });
+
+      $("dlgDrives").addEventListener("click", async (e) => {
+        const igBtn = e.target.closest("[data-toggle-ignore]");
+        if (igBtn) {
+          state.drives = await api("/api/drives/toggle_ignore", "POST", { path: igBtn.dataset.toggleIgnore });
+          renderDrivesModal();
+          return;
+        }
+        const impBtn = e.target.closest("[data-start-import]");
+        if (impBtn) { startImportCountdown(impBtn.dataset.startImport); return; }
+        const canBtn = e.target.closest("[data-cancel-import]");
+        if (canBtn) { cancelImportCountdown(canBtn.dataset.cancelImport); return; }
+        const remBtn = e.target.closest("[data-remove-folder]");
+        if (remBtn) {
+          const role = remBtn.dataset.removeFolder;
+          const target = remBtn.dataset.folderPath;
+          const cfg = await api("/api/config");
+          const key = role === "library" ? "library_folders" : "intake_folders";
+          const next = (cfg[key] || []).filter((p) => p.toLowerCase() !== target.toLowerCase());
+          await api("/api/config", "POST", { [key]: next });
+          await refreshDrives();
+          return;
+        }
+        const missBtn = e.target.closest("[data-missing-action]");
+        if (missBtn) {
+          state.drives = await api("/api/drives/missing_action", "POST", {
+            action: missBtn.dataset.missingAction,
+            path: missBtn.dataset.missingPath
+          });
+          renderDrivesModal();
+        }
+      });
+
+      // Series Groupings
+      $("btnRefreshGroups").addEventListener("click", refreshSeriesGroups);
+      $("chkSkipZeroKb").addEventListener("change", async () => {
+        await api("/api/config", "POST", { skip_zero_kb_series: $("chkSkipZeroKb").checked });
+        refreshSeriesGroups();
+      });
+      $("btnBrowsePresetParent").addEventListener("click", () => {
+        openFolderBrowser($("inpPresetParent").value, (picked) => { $("inpPresetParent").value = picked; });
+      });
+      $("btnSavePresetParent").addEventListener("click", async () => {
+        await api("/api/config", "POST", { series_groups_root_parent: $("inpPresetParent").value });
+        toast("Preset Parent Folder saved.", "ok");
+      });
+      $("btnCreateGroupFolder").addEventListener("click", async () => {
+        try {
+          const r = await api("/api/series_groups/create_folder", "POST", { folder_name: $("inpNewGroupFolder").value });
+          $("inpNewGroupFolder").value = "";
+          toast(`Created root folder: ${r.path}`, "ok");
+          refreshSeriesGroups();
+        } catch (e) { toast(e.message, "err"); }
+      });
+      $("btnSaveCustomGroup").addEventListener("click", async () => {
+        const sids = Array.from(document.querySelectorAll(".chk-series:checked")).map((c) => Number(c.value));
+        try {
+          await api("/api/series_groups/save", "POST", {
+            name: $("inpGroupName").value,
+            group_type: "custom",
+            target_root: $("selGroupTargetRoot").value,
+            series_ids: sids
+          });
+          $("inpGroupName").value = "";
+          toast("Custom series group saved.", "ok");
+          refreshSeriesGroups();
+        } catch (e) { toast(e.message, "err"); }
+      });
+      $("unregisteredRootsList").addEventListener("click", async (e) => {
+        const btn = e.target.closest("[data-import-root]");
+        if (!btn) return;
+        const folderPath = btn.dataset.importRoot;
+        try {
+          await api("/api/series_groups/import_root_folder", "POST", { path: folderPath });
+          toast(`Imported root folder into Sonarr: ${folderPath}`, "ok");
+          refreshSeriesGroups();
+        } catch (err) { toast(err.message, "err"); }
+      });
+      $("customGroupsList").addEventListener("click", async (e) => {
+        const btn = e.target.closest("[data-del-group]");
+        if (!btn) return;
+        await api("/api/series_groups/delete", "POST", { id: btn.dataset.delGroup });
+        refreshSeriesGroups();
+      });
+      $("seriesInventoryContainer").addEventListener("change", (e) => {
+        if (e.target.id === "chkSelectAllSeries") {
+          document.querySelectorAll(".chk-series").forEach((c) => { c.checked = e.target.checked; });
+        }
+      });
+      $("seriesInventoryContainer").addEventListener("click", async (e) => {
+        const btn = e.target.closest("[data-ignore-series]");
+        if (!btn) return;
+        await api("/api/series_groups/ignore", "POST", {
+          series_id: Number(btn.dataset.ignoreSeries),
+          action: btn.dataset.ignoreAction,
+          title: btn.dataset.seriesTitle,
+          path: btn.dataset.seriesPath
+        });
+        refreshSeriesGroups();
+      });
+      $("btnMoveSelectedSeries").addEventListener("click", async () => {
+        const sids = Array.from(document.querySelectorAll(".chk-series:checked")).map((c) => Number(c.value));
+        const target = $("selBulkMoveRoot").value;
+        try {
+          const r = await api("/api/series_groups/move", "POST", { series_ids: sids, target_root: target });
+          toast(`Queued ${r.count} series relocation job(s).`, "ok");
+          refreshJobs();
+        } catch (e) { toast(e.message, "err"); }
+      });
+      $("btnBulkDeleteSeries").addEventListener("click", async () => {
+        const sids = Array.from(document.querySelectorAll(".chk-series:checked")).map((c) => Number(c.value));
+        if (!sids.length) { toast("Select at least one series.", "warn"); return; }
+        if (!confirm(`Quarantine files and remove ${sids.length} series from Sonarr?`)) return;
+        try {
+          await api("/api/series_groups/bulk_delete", "POST", {
+            series_ids: sids,
+            add_exclusion: $("chkBulkDeleteExclude").checked
+          });
+          toast("Bulk delete job queued.", "warn");
+          refreshJobs();
+        } catch (e) { toast(e.message, "err"); }
+      });
+
+      // Routing Flows
+      $("btnSaveRoutingRule").addEventListener("click", async () => {
+        const splitCsv = (v) => v.split(",").map((x) => x.trim()).filter(Boolean);
+        const criteria = {
+          tags: splitCsv($("inpRuleTags").value),
+          genres: splitCsv($("inpRuleGenres").value),
+          network: $("inpRuleNetwork").value.trim(),
+          seriesType: $("selRuleSeriesType").value,
+          status: $("selRuleStatus").value,
+          titleKeywords: splitCsv($("inpRuleKeywords").value),
+          yearMin: $("inpRuleYearMin").value ? Number($("inpRuleYearMin").value) : null,
+          yearMax: $("inpRuleYearMax").value ? Number($("inpRuleYearMax").value) : null
+        };
+        try {
+          await api("/api/routing/rules/save", "POST", {
+            name: $("inpRuleName").value,
+            target_root: $("selRuleTargetRoot").value,
+            enabled: true,
+            criteria
+          });
+          $("inpRuleName").value = "";
+          toast("Routing rule saved.", "ok");
+          refreshRouting();
+        } catch (e) { toast(e.message, "err"); }
+      });
+      $("routingRulesContainer").addEventListener("click", async (e) => {
+        const del = e.target.closest("[data-del-rule]");
+        if (del) {
+          await api("/api/routing/rules/delete", "POST", { id: del.dataset.delRule });
+          refreshRouting();
+          return;
+        }
+        const reord = e.target.closest("[data-reorder-rule]");
+        if (reord) {
+          await api("/api/routing/rules/reorder", "POST", { id: reord.dataset.reorderRule, direction: reord.dataset.dir });
+          refreshRouting();
+        }
+      });
+      $("btnImportSonarrFilters").addEventListener("click", async () => {
+        try {
+          const r = await api("/api/routing/import_custom_filters", "POST", {});
+          toast(`Imported ${r.imported} Sonarr custom filter(s).`, "ok");
+          refreshRouting();
+        } catch (e) { toast(e.message, "err"); }
+      });
+      $("btnPreviewRouting").addEventListener("click", async () => {
+        try {
+          const r = await api("/api/routing/preview", "POST", {});
+          renderRoutingPreview(r.proposals);
+        } catch (e) { toast(e.message, "err"); }
+      });
+      $("btnApplyRouting").addEventListener("click", async () => {
+        try {
+          const r = await api("/api/routing/apply", "POST", { proposals: state.routing.proposals });
+          toast(`Queued ${r.count} series relocation job(s).`, "ok");
+          refreshJobs();
+        } catch (e) { toast(e.message, "err"); }
+      });
+
+      // Maintenance
+      $("btnSaveMaintenance").addEventListener("click", async () => {
+        await api("/api/config", "POST", {
+          defrag_schedule: $("selDefragSchedule").value,
+          defrag_contig_path: $("inpContigPath").value
+        });
+        toast("Maintenance settings saved.", "ok");
+      });
+      $("btnRunDefrag").addEventListener("click", async () => {
+        try {
+          await api("/api/maintenance/defrag", "POST", {});
+          toast("Spinning HDD defragmentation job queued.", "ok");
+          refreshJobs();
+        } catch (e) { toast(e.message, "err"); }
+      });
+      $("btnElevateAdmin").addEventListener("click", async () => {
+        try {
+          const r = await api("/api/maintenance/elevate", "POST", {});
+          toast(r.message, "warn");
+        } catch (e) { toast(e.message, "err"); }
+      });
+
+      // Quarantine
+      $("btnRefreshQuarantine").addEventListener("click", refreshQuarantine);
+      $("quarantineContainer").addEventListener("click", async (e) => {
+        const resBtn = e.target.closest("[data-restore-q]");
+        if (resBtn) {
+          try {
+            await api("/api/quarantine/restore", "POST", { id: resBtn.dataset.restoreQ });
+            toast("Item restored from quarantine.", "ok");
+            refreshQuarantine();
+          } catch (err) { toast(err.message, "err"); }
+          return;
+        }
+        const purgeBtn = e.target.closest("[data-purge-q]");
+        if (purgeBtn) {
+          if (!confirm("Permanently delete this quarantined item?")) return;
+          try {
+            await api("/api/quarantine/purge", "POST", { id: purgeBtn.dataset.purgeQ });
+            toast("Item permanently purged.", "warn");
+            refreshQuarantine();
+          } catch (err) { toast(err.message, "err"); }
+        }
+      });
+
+      // Jobs Modal & Banner cancel controls
+      $("btnCancelActiveJob").addEventListener("click", async () => {
+        const jid = $("btnCancelActiveJob").dataset.jobId;
+        if (!jid) return;
+        try {
+          await api("/api/jobs/cancel", "POST", { id: jid });
+          toast("Cancellation requested for active job.", "warn");
+          await refreshJobs();
+        } catch (err) { toast(err.message, "err"); }
+      });
+      $("btnCancelAllJobs").addEventListener("click", async () => {
+        try {
+          const r = await api("/api/jobs/cancel", "POST", { all: true });
+          toast(`Cancellation requested for ${r.cancelled_count || 0} active/queued job(s).`, "warn");
+          await refreshJobs();
+          renderJobsModal();
+        } catch (err) { toast(err.message, "err"); }
+      });
+      $("jobsListContainer").addEventListener("click", async (e) => {
+        const btn = e.target.closest("[data-cancel-job]");
+        if (!btn) return;
+        try {
+          await api("/api/jobs/cancel", "POST", { id: btn.dataset.cancelJob });
+          toast("Job cancellation requested.", "warn");
+          await refreshJobs();
+          renderJobsModal();
+        } catch (err) { toast(err.message, "err"); }
+      });
+      $("btnToggleJobSort").addEventListener("click", async () => {
+        const next = state.jobs.sort_order === "oldest" ? "newest" : "oldest";
+        await api("/api/config", "POST", { job_sort_order: next });
+        await refreshJobs();
+        renderJobsModal();
+      });
+      $("chkJobAutoClear").addEventListener("change", async () => {
+        await api("/api/config", "POST", { job_auto_clear: $("chkJobAutoClear").checked });
+        await refreshJobs();
+        renderJobsModal();
+      });
+      $("btnClearCompletedJobs").addEventListener("click", async () => {
+        await api("/api/jobs/clear", "POST", {});
+        await refreshJobs();
+        renderJobsModal();
+      });
+      $("retryQueueContainer").addEventListener("click", async (e) => {
+        const rn = e.target.closest("[data-retry-now]");
+        if (rn) {
+          const r = await api("/api/retry_queue/retry_now", "POST", { id: rn.dataset.retryNow });
+          toast(r.executed ? "Move queued for immediate execution." : ("Still blocked: " + r.reason), r.executed ? "ok" : "warn");
+          await refreshJobs();
+          renderJobsModal();
+          return;
+        }
+        const cn = e.target.closest("[data-cancel-retry]");
+        if (cn) {
+          await api("/api/retry_queue/cancel", "POST", { id: cn.dataset.cancelRetry });
+          await refreshJobs();
+          renderJobsModal();
+        }
+      });
+
+      // Folder Browser modal
+      $("btnBrowseUp").addEventListener("click", () => loadBrowsePath(state.browser.parentPath));
+      $("browserEntriesContainer").addEventListener("click", (e) => {
+        const btn = e.target.closest("[data-browse-into]");
+        if (btn) loadBrowsePath(btn.dataset.browseInto);
+      });
+      $("btnBrowseMkdir").addEventListener("click", async () => {
+        if (!state.browser.currentPath) { toast("Select a drive first.", "warn"); return; }
+        const name = prompt("New folder name:");
+        if (!name) return;
+        try {
+          await api("/api/browse_mkdir", "POST", { parent_path: state.browser.currentPath, folder_name: name });
+          await loadBrowsePath(state.browser.currentPath);
+        } catch (e) { toast(e.message, "err"); }
+      });
+      $("btnBrowserSelect").addEventListener("click", () => {
+        if (!state.browser.currentPath) { toast("Select a folder first.", "warn"); return; }
+        $("dlgBrowser").close();
+        if (typeof state.browser.onSelect === "function") state.browser.onSelect(state.browser.currentPath);
+      });
+
+      // Settings modal
+      $("btnBrowseStaging").addEventListener("click", () => {
+        openFolderBrowser($("inpStagingFolder").value, (picked) => { $("inpStagingFolder").value = picked; });
+      });
+      $("btnTestSonarr").addEventListener("click", async () => {
+        try {
+          const r = await api("/api/sonarr/test", "POST", {
+            sonarr_url: $("inpSonarrUrl").value,
+            sonarr_api_key: $("inpSonarrApiKey").value
+          });
+          toast(`Connected to ${r.appName} ${r.version}`, "ok");
+        } catch (e) { toast(e.message, "err"); }
+      });
+      $("btnTestTorrent").addEventListener("click", async () => {
+        try {
+          const r = await api("/api/torrent/test", "POST", {
+            torrent_client: $("selTorrentClient").value,
+            torrent_url: $("inpTorrentUrl").value,
+            torrent_username: $("inpTorrentUser").value,
+            torrent_password: $("inpTorrentPass").value
+          });
+          toast(`Connected to ${r.client}: ${r.active_torrents} active torrent(s).`, "ok");
+        } catch (e) { toast(e.message, "err"); }
+      });
+      $("btnSaveSettings").addEventListener("click", async () => {
+        try {
+          await api("/api/config", "POST", {
+            sonarr_url: $("inpSonarrUrl").value,
+            sonarr_api_key: $("inpSonarrApiKey").value,
+            torrent_client: $("selTorrentClient").value,
+            torrent_url: $("inpTorrentUrl").value,
+            torrent_username: $("inpTorrentUser").value,
+            torrent_password: $("inpTorrentPass").value,
+            default_staging_folder: $("inpStagingFolder").value,
+            quarantine_mode: $("selQuarantineMode").value,
+            min_episode_mb: Number($("inpMinEpisodeMb").value || 45),
+            auto_register_unmapped: $("chkAutoRegister").checked
+          });
+          $("dlgSettings").close();
+          toast("Settings saved.", "ok");
+        } catch (e) { toast(e.message, "err"); }
+      });
+      $("btnCheckUpdate").addEventListener("click", async () => {
+        if (!confirm("Contact api.github.com to check for the latest Sonarr Companion release?")) return;
+        $("updateCheckResult").textContent = "Checking...";
+        try {
+          const r = await api("/api/check_update", "POST", {});
+          $("updateCheckResult").textContent = r.update_available
+            ? `Update available: ${r.latest_version} (current ${r.current_version})`
+            : `Up to date (${r.current_version}).`;
+        } catch (e) { $("updateCheckResult").textContent = "Check failed: " + e.message; }
+      });
+
+      // Initial load + periodic polling
+      refreshHealth();
+      refreshScanResults();
+      refreshJobs();
+      setInterval(() => {
+        refreshJobs();
+        if (state.jobs.active_count > 0) refreshScanResults();
+      }, 2500);
+    });
+  </script>
+</body>
+</html>
