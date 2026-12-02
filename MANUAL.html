@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Sonarr Companion — User Manual</title>
+</head>
+<body style="margin: 0; padding: 24px 10px; background: #f8fafc; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; color: #1e293b; line-height: 1.65;">
+  <main style="max-width: 700px; margin: 0 auto; background: #ffffff; border: 1px solid #e2e8f0; border-radius: 8px; padding: 32px 28px; color: #1e293b; line-height: 1.65;">
+
+    <!-- Header Banner -->
+    <header style="border-bottom: 1px solid #e2e8f0; padding-bottom: 16px; margin-bottom: 24px;">
+      <div style="display: flex; align-items: center; gap: 12px; margin-bottom: 6px;">
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36" width="36" height="36" aria-hidden="true">
+          <rect x="2" y="2" width="32" height="32" rx="8" fill="#0f172a"></rect>
+          <rect x="7" y="9" width="22" height="14" rx="2.5" fill="none" stroke="#35c5f4" stroke-width="2.2"></rect>
+          <line x1="13" y1="27" x2="23" y2="27" stroke="#35c5f4" stroke-width="2.2" stroke-linecap="round"></line>
+          <line x1="18" y1="23" x2="18" y2="27" stroke="#35c5f4" stroke-width="2.2" stroke-linecap="round"></line>
+          <circle cx="18" cy="16" r="2.8" fill="#35c5f4"></circle>
+        </svg>
+        <div>
+          <h1 style="font-size: 22px; font-weight: 700; color: #0f172a; margin: 0 0 4px 0;">Sonarr Companion — User Manual</h1>
+          <div style="font-size: 13px; color: #64748b; font-weight: 500; text-transform: uppercase; letter-spacing: 0.5px;">Release v1.0.0 • Windows 10/11 Pro (64-bit) • Local-First Multi-Drive Organiser</div>
+        </div>
+      </div>
+    </header>
+
+    <!-- Overview Highlight Card -->
+    <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-left: 4px solid #2563eb; border-radius: 6px; padding: 14px 16px; margin-bottom: 16px;">
+      <strong style="color: #0f172a; font-weight: 600;">What is Sonarr Companion?</strong>
+      <p style="margin: 6px 0 0 0; font-size: 14px; color: #334155;">
+        Sonarr Companion is a 100% local-first web utility bound strictly to <code style="background: #e2e8f0; padding: 1px 5px; border-radius: 4px; font-size: 12px;">http://127.0.0.1:8086</code> that extends Sonarr v3/v4 for multi-drive TV series libraries. It communicates exclusively through Sonarr's official REST API (<code style="background: #e2e8f0; padding: 1px 5px; border-radius: 4px; font-size: 12px;">/api/v3/*</code>) and never opens or modifies Sonarr's own SQLite database.
+      </p>
+    </div>
+
+    <!-- Section 1: Installation & Startup -->
+    <h2 style="background: #f1f5f9; border-left: 4px solid #2563eb; padding: 8px 12px; border-radius: 4px; font-size: 16px; font-weight: 700; color: #0f172a; margin-top: 24px; margin-bottom: 14px;">1. Installation &amp; Startup</h2>
+    <ul style="padding-left: 20px; margin: 0 0 16px 0;">
+      <li style="font-size: 14px; line-height: 1.65; margin-bottom: 10px; color: #334155;"><strong style="color: #0f172a; font-weight: 600;">Standalone Executable:</strong> Download <code style="background: #e2e8f0; padding: 1px 5px; border-radius: 4px; font-size: 12px;">SonarrCompanion.exe</code> from the <a href="https://github.com/jacosmitza/sonarr-companion/releases" target="_blank" rel="noopener noreferrer" style="color: #1d4ed8; text-decoration: underline; font-weight: 500;">GitHub Releases</a> page and run it from a dedicated folder. It bundles <code style="background: #e2e8f0; padding: 1px 5px; border-radius: 4px; font-size: 12px;">dashboard.html</code>, <code style="background: #e2e8f0; padding: 1px 5px; border-radius: 4px; font-size: 12px;">pymediainfo</code>, and <code style="background: #e2e8f0; padding: 1px 5px; border-radius: 4px; font-size: 12px;">send2trash</code>.</li>
+      <li style="font-size: 14px; line-height: 1.65; margin-bottom: 10px; color: #334155;"><strong style="color: #0f172a; font-weight: 600;">Running from Source:</strong> Double-click <code style="background: #e2e8f0; padding: 1px 5px; border-radius: 4px; font-size: 12px;">Launch_Sonarr_Companion.bat</code> (requires Python 3.10+ 64-bit). The launcher skips inactive Windows Store aliases, installs missing libraries automatically via <code style="background: #e2e8f0; padding: 1px 5px; border-radius: 4px; font-size: 12px;">pip</code>, and logs diagnostics to <code style="background: #e2e8f0; padding: 1px 5px; border-radius: 4px; font-size: 12px;">sonarr_companion.log</code>.</li>
+      <li style="font-size: 14px; line-height: 1.65; margin-bottom: 10px; color: #334155;"><strong style="color: #0f172a; font-weight: 600;">Automatic Browser Tab &amp; Session Handoff:</strong> On startup, your default browser opens <code style="background: #e2e8f0; padding: 1px 5px; border-radius: 4px; font-size: 12px;">http://127.0.0.1:8086</code> automatically in a new tab. Re-launching while already running gracefully shuts down the previous session and starts a clean new session.</li>
+    </ul>
+
+    <!-- Section 2: Initial Configuration -->
+    <h2 style="background: #f1f5f9; border-left: 4px solid #2563eb; padding: 8px 12px; border-radius: 4px; font-size: 16px; font-weight: 700; color: #0f172a; margin-top: 24px; margin-bottom: 14px;">2. Initial Configuration</h2>
+    <table style="width: 100%; border-collapse: collapse; margin-top: 12px; margin-bottom: 16px; font-size: 13px;">
+      <thead>
+        <tr>
+          <th style="background: #f8fafc; color: #475569; font-weight: 600; text-align: left; padding: 8px 10px; border-bottom: 2px solid #e2e8f0;">Step</th>
+          <th style="background: #f8fafc; color: #475569; font-weight: 600; text-align: left; padding: 8px 10px; border-bottom: 2px solid #e2e8f0;">Action in Dashboard</th>
+          <th style="background: #f8fafc; color: #475569; font-weight: 600; text-align: left; padding: 8px 10px; border-bottom: 2px solid #e2e8f0;">Purpose</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td style="padding: 8px 10px; border-bottom: 1px solid #f1f5f9; color: #334155;"><span style="background: #dbeafe; color: #1e40af; padding: 2px 8px; border-radius: 12px; font-size: 11px; font-weight: 600;">Step 1</span></td>
+          <td style="padding: 8px 10px; border-bottom: 1px solid #f1f5f9; color: #334155;"><strong style="color: #0f172a; font-weight: 600;">Settings → Sonarr API</strong></td>
+          <td style="padding: 8px 10px; border-bottom: 1px solid #f1f5f9; color: #334155;">Enter Sonarr URL (e.g. <code style="font-size: 12px;">http://127.0.0.1:8989</code>) and API key (DPAPI-encrypted at rest), then click <em>Test Connection</em> and <em>Save</em>.</td>
+        </tr>
+        <tr>
+          <td style="padding: 8px 10px; border-bottom: 1px solid #f1f5f9; color: #334155;"><span style="background: #dbeafe; color: #1e40af; padding: 2px 8px; border-radius: 12px; font-size: 11px; font-weight: 600;">Step 2</span></td>
+          <td style="padding: 8px 10px; border-bottom: 1px solid #f1f5f9; color: #334155;"><strong style="color: #0f172a; font-weight: 600;">Settings → Torrent Guard</strong></td>
+          <td style="padding: 8px 10px; border-bottom: 1px solid #f1f5f9; color: #334155;">Optionally connect qBittorrent (WebUI API v2), Transmission (RPC), or Deluge (Web JSON-RPC) to protect actively seeding files.</td>
+        </tr>
+        <tr>
+          <td style="padding: 8px 10px; border-bottom: 1px solid #f1f5f9; color: #334155;"><span style="background: #dbeafe; color: #1e40af; padding: 2px 8px; border-radius: 12px; font-size: 11px; font-weight: 600;">Step 3</span></td>
+          <td style="padding: 8px 10px; border-bottom: 1px solid #f1f5f9; color: #334155;"><strong style="color: #0f172a; font-weight: 600;">Sync Sonarr &amp; Drives</strong></td>
+          <td style="padding: 8px 10px; border-bottom: 1px solid #f1f5f9; color: #334155;">Click <em>Sync Sonarr</em> to import root folders, series, tags, and naming formats. Open <em>Drives &amp; Folders</em> to add Download/Intake folders or toggle <em>Active ⇄ Ignore</em>.</td>
+        </tr>
+        <tr>
+          <td style="padding: 8px 10px; border-bottom: 1px solid #f1f5f9; color: #334155;"><span style="background: #dcfce7; color: #166534; padding: 2px 8px; border-radius: 12px; font-size: 11px; font-weight: 600;">Step 4</span></td>
+          <td style="padding: 8px 10px; border-bottom: 1px solid #f1f5f9; color: #334155;"><strong style="color: #0f172a; font-weight: 600;">Scan All Drives</strong></td>
+          <td style="padding: 8px 10px; border-bottom: 1px solid #f1f5f9; color: #334155;">Runs the unified scan across all active Library and Intake drives to populate Duplicates, Intake Triage, and Empty/Stale Season Pruning.</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <!-- Section 3: Core Operational Workflows -->
+    <h2 style="background: #f1f5f9; border-left: 4px solid #2563eb; padding: 8px 12px; border-radius: 4px; font-size: 16px; font-weight: 700; color: #0f172a; margin-top: 24px; margin-bottom: 14px;">3. Core Operational Workflows</h2>
+
+    <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-left: 4px solid #16a34a; border-radius: 6px; padding: 14px 16px; margin-bottom: 16px;">
+      <strong style="color: #0f172a; font-weight: 600;">Duplicates &amp; Stranded Intake Triage</strong>
+      <ul style="padding-left: 18px; margin: 8px 0 0 0;">
+        <li style="font-size: 14px; line-height: 1.65; margin-bottom: 6px; color: #334155;"><strong style="color: #0f172a; font-weight: 600;">Duplicate Eliminator:</strong> Ranks multi-drive duplicates by resolution, HDR/Dolby Vision, codec, audio channels, bitrate, and source. Click <em>Approve</em> or <em>Approve All</em> to promote winners via 4 MiB verified chunked copies and quarantine inferior copies.</li>
+        <li style="font-size: 14px; line-height: 1.65; margin-bottom: 6px; color: #334155;"><strong style="color: #0f172a; font-weight: 600;">Intake Triage:</strong> Detects stranded single episodes and complete season packs above your minimum episode MB threshold, moves matching subtitles, quarantines leftover clutter, and triggers Sonarr <code style="font-size: 12px;">RescanSeries</code>.</li>
+        <li style="font-size: 14px; line-height: 1.65; margin-bottom: 0; color: #334155;"><strong style="color: #0f172a; font-weight: 600;">Locked / Seeding Retry Schedule:</strong> Approving a <span style="background: #fef3c7; color: #92400e; padding: 1px 6px; border-radius: 10px; font-size: 11px; font-weight: 600;">SEEDING</span> or <span style="background: #fee2e2; color: #991b1b; padding: 1px 6px; border-radius: 10px; font-size: 11px; font-weight: 600;">LOCKED</span> item adds it to the persistent SQLite retry queue. A background worker retries automatically every 60 seconds, with <em>Retry Now</em> and <em>Cancel</em> controls inside <em>Job Queue</em>.</li>
+      </ul>
+    </div>
+
+    <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-left: 4px solid #2563eb; border-radius: 6px; padding: 14px 16px; margin-bottom: 16px;">
+      <strong style="color: #0f172a; font-weight: 600;">Series Groupings, Unregistered Roots &amp; Routing Flows</strong>
+      <ul style="padding-left: 18px; margin: 8px 0 0 0;">
+        <li style="font-size: 14px; line-height: 1.65; margin-bottom: 6px; color: #334155;"><strong style="color: #0f172a; font-weight: 600;">Unregistered Root Folders:</strong> On-disk folders in Library Folders or under your Preset Parent Folder that do not exist in Sonarr are listed with a one-click <em>Import to Sonarr</em> button.</li>
+        <li style="font-size: 14px; line-height: 1.65; margin-bottom: 6px; color: #334155;"><strong style="color: #0f172a; font-weight: 600;">Preset Parent &amp; + Create Folder:</strong> Set a Preset Parent Folder to create, register in Sonarr, and assign new group root folders in one click.</li>
+        <li style="font-size: 14px; line-height: 1.65; margin-bottom: 0; color: #334155;"><strong style="color: #0f172a; font-weight: 600;">Routing Flows:</strong> Build priority-ordered rules (or import Sonarr Custom Filters), run a <em>Dry-Run Preview</em>, and queue safe two-phase <code style="font-size: 12px;">robocopy.exe /E /MOVE</code> relocations.</li>
+      </ul>
+    </div>
+
+    <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-left: 4px solid #f59e0b; border-radius: 6px; padding: 14px 16px; margin-bottom: 16px;">
+      <strong style="color: #0f172a; font-weight: 600;">Empty &amp; Stale Season Folder Rescue &amp; Pruning</strong>
+      <ul style="padding-left: 18px; margin: 8px 0 0 0;">
+        <li style="font-size: 14px; line-height: 1.65; margin-bottom: 6px; color: #334155;"><strong style="color: #0f172a; font-weight: 600;">Empty / Orphaned Folders:</strong> Clearly badged as <span style="background: #fee2e2; color: #991b1b; padding: 1px 6px; border-radius: 10px; font-size: 11px; font-weight: 600;">ORPHANED (NO VIDEO)</span>, <span style="background: #fee2e2; color: #991b1b; padding: 1px 6px; border-radius: 10px; font-size: 11px; font-weight: 600;">STALE SEASON (NO VIDEO)</span>, or <span style="background: #fef3c7; color: #92400e; padding: 1px 6px; border-radius: 10px; font-size: 11px; font-weight: 600;">SONARR TRACKED</span>. Leftover non-video files are quarantined before directory removal.</li>
+        <li style="font-size: 14px; line-height: 1.65; margin-bottom: 0; color: #334155;"><strong style="color: #0f172a; font-weight: 600;">Rescue Before Pruning:</strong> When an invalid/differently named season folder (e.g. <code style="font-size: 12px;">Season 1</code> or <code style="font-size: 12px;">S01 Old</code>) still contains video files, Sonarr Companion compares its contents against the real Sonarr season folders and offers <em>Move &amp; Prune</em> (or <em>Move Missing</em> if duplicates also exist) to move and rename missing episodes cleanly before removing the stale folder.</li>
+      </ul>
+    </div>
+
+    <!-- Section 4: Maintenance, Job Queue & Diagnostics -->
+    <h2 style="background: #f1f5f9; border-left: 4px solid #2563eb; padding: 8px 12px; border-radius: 4px; font-size: 16px; font-weight: 700; color: #0f172a; margin-top: 24px; margin-bottom: 14px;">4. Maintenance, Job Queue &amp; Diagnostics</h2>
+    <ul style="padding-left: 20px; margin: 0 0 16px 0;">
+      <li style="font-size: 14px; line-height: 1.65; margin-bottom: 10px; color: #334155;"><strong style="color: #0f172a; font-weight: 600;">Job Cancellation:</strong> Cancel any queued or in-progress job from the top progress banner or inside the <em>Job Queue</em> modal (including <em>Cancel All Active</em>). Cross-drive copies abort cleanly between 4 MiB chunks and delete partial <code style="font-size: 12px;">.sc_tmp</code> files; active <code style="font-size: 12px;">robocopy.exe</code> processes are terminated cleanly.</li>
+      <li style="font-size: 14px; line-height: 1.65; margin-bottom: 10px; color: #334155;"><strong style="color: #0f172a; font-weight: 600;">Spinning HDD Defragmentation:</strong> Detects physical media types via PowerShell <code style="font-size: 12px;">Get-PhysicalDisk</code> and strictly skips SSDs and unverified drives. Uses Sysinternals <code style="font-size: 12px;">contig64.exe</code> with automatic Windows <code style="font-size: 12px;">defrag.exe</code> fallback and one-click <em>Restart as Administrator (UAC)</em>.</li>
+      <li style="font-size: 14px; line-height: 1.65; margin-bottom: 10px; color: #334155;"><strong style="color: #0f172a; font-weight: 600;">Quarantine Manager &amp; Logfile:</strong> Inspect, restore, or permanently purge quarantined items in the <em>Quarantine</em> tab. Review runtime output in <code style="font-size: 12px;">sonarr_companion.log</code> (auto-rotated at 2 MiB × 3 backups and auto-pruned after 2 days).</li>
+    </ul>
+
+    <!-- Section 5: Code Signing Policy & Privacy -->
+    <h2 style="background: #f1f5f9; border-left: 4px solid #2563eb; padding: 8px 12px; border-radius: 4px; font-size: 16px; font-weight: 700; color: #0f172a; margin-top: 24px; margin-bottom: 14px;">5. Code Signing Policy &amp; Privacy</h2>
+    <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-left: 4px solid #16a34a; border-radius: 6px; padding: 14px 16px; margin-bottom: 16px;">
+      <p style="margin: 0 0 8px 0; font-size: 14px; color: #334155;">
+        Free code signing provided by <a href="https://signpath.io/" target="_blank" rel="noopener noreferrer" style="color: #1d4ed8; text-decoration: underline; font-weight: 500;">SignPath.io</a>, certificate by <a href="https://signpath.org/" target="_blank" rel="noopener noreferrer" style="color: #1d4ed8; text-decoration: underline; font-weight: 500;">SignPath Foundation</a>.
+      </p>
+      <p style="margin: 0 0 8px 0; font-size: 14px; color: #334155;">
+        <strong style="color: #0f172a; font-weight: 600;">Committers, Reviewers &amp; Approvers:</strong> <code style="font-size: 12px;">@jacosmitza</code> (Jaco Smit)
+      </p>
+      <p style="margin: 0; font-size: 14px; color: #334155;">
+        <strong style="color: #0f172a; font-weight: 600;">Privacy Policy:</strong> "This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it."
+      </p>
+    </div>
+
+    <footer style="border-top: 1px solid #e2e8f0; padding-top: 14px; margin-top: 24px; font-size: 12px; color: #64748b; text-align: center;">
+      Sonarr Companion • Local-First Windows TV Library Organiser • <a href="https://github.com/jacosmitza/sonarr-companion" target="_blank" rel="noopener noreferrer" style="color: #1d4ed8; text-decoration: underline; font-weight: 500;">github.com/jacosmitza/sonarr-companion</a>
+    </footer>
+  </main>
+</body>
+</html>
