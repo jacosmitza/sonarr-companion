@@ -50,7 +50,7 @@ except Exception:
     HAS_SEND2TRASH = False
 
 APP_NAME = "Sonarr Companion"
-APP_VERSION = "v1.0.0"
+APP_VERSION = "v1.1.0"
 BIND_HOST = "127.0.0.1"
 BIND_PORT = 8086
 SERVER_INSTANCE_ID = f"{os.getpid()}-{int(time.time() * 1000)}"
