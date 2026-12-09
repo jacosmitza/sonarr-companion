@@ -8,66 +8,246 @@
   <title>Sonarr Companion</title>
   <style>
     :root {
+      /* Radarr Companion Layout + Sonarr Dark Theme Palette */
       --bg: #202020;
+      --sidebar-bg: #262626;
+      --topbar-bg: #2a2a2a;
       --surface: #262626;
-      --surface-alt: #2d2d2d;
+      --surface-alt: #303030;
+      --panel-2: #1d1d1d;
       --border: #3a3a3a;
       --text: #e6e6e6;
-      --text-muted: #9e9e9e;
+      --text-muted: #9b9b9b;
       --accent: #35c5f4;
       --accent-2: #5d9cec;
       --warn: #f0ad4e;
       --success: #27c24c;
       --danger: #f05050;
-      --radius: 6px;
+      --radius: 4px;
+      --sidebar-w: 224px;
+      --topbar-h: 58px;
     }
     * { box-sizing: border-box; }
     body {
       margin: 0;
-      font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+      padding: 0;
+      font-family: "Roboto", "Segoe UI", system-ui, -apple-system, sans-serif;
       background: var(--bg);
       color: var(--text);
       font-size: 14px;
-      line-height: 1.45;
+      line-height: 1.48;
     }
-    header {
-      background: #1b1b1b;
-      border-bottom: 1px solid var(--border);
-      padding: 12px 20px;
+
+    /* App Shell: Fixed Left Sidebar + Sticky Topbar + Scrollable Main */
+    .app-shell {
       display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 16px;
-      flex-wrap: wrap;
+      min-height: 100vh;
     }
-    .brand {
+    aside.sonarr-sidebar {
+      width: var(--sidebar-w);
+      flex-shrink: 0;
+      background: var(--sidebar-bg);
+      border-right: 1px solid #161616;
+      display: flex;
+      flex-direction: column;
+      position: fixed;
+      top: 0;
+      bottom: 0;
+      left: 0;
+      z-index: 20;
+    }
+    .sidebar-brand {
+      height: var(--topbar-h);
       display: flex;
       align-items: center;
       gap: 10px;
+      padding: 0 18px;
+      background: #232323;
+      border-bottom: 1px solid #161616;
     }
-    .brand h1 {
-      margin: 0;
-      font-size: 18px;
-      font-weight: 600;
+    .brand-logo {
+      width: 28px;
+      height: 28px;
+      border-radius: 6px;
+      background: var(--accent);
+      color: #111;
+      font-weight: 900;
+      font-size: 16px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      letter-spacing: -0.5px;
+    }
+    .brand-text {
+      font-size: 16px;
+      font-weight: 700;
+      color: #fff;
+      letter-spacing: 0.2px;
+      display: block;
+      line-height: 1.15;
+    }
+    .brand-sub {
+      font-size: 10px;
       color: var(--accent);
-      letter-spacing: 0.3px;
+      text-transform: uppercase;
+      letter-spacing: 0.8px;
+      display: block;
     }
+    nav.tabs.sidebar-nav {
+      flex: 1;
+      padding: 12px 0;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 0;
+      background: transparent;
+      border-bottom: none;
+    }
+    .nav-section-label {
+      font-size: 10px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.9px;
+      color: #777;
+      padding: 10px 18px 6px;
+    }
+    button.sidebar-item {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 18px;
+      background: transparent;
+      border: none;
+      border-left: 3px solid transparent;
+      border-radius: 0;
+      color: #cfcfcf;
+      font-size: 14px;
+      font-weight: 500;
+      text-align: left;
+      cursor: pointer;
+      transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+    }
+    button.sidebar-item:hover {
+      background: #2f2f2f;
+      color: #ffffff;
+      border-color: transparent;
+    }
+    button.sidebar-item.active {
+      background: #303030;
+      color: var(--accent);
+      border-left-color: var(--accent);
+      font-weight: 600;
+    }
+    .sidebar-count {
+      font-size: 11px;
+      font-weight: 700;
+      padding: 1px 7px;
+      border-radius: 999px;
+      background: #383838;
+      color: #e0e0e0;
+    }
+    button.sidebar-item.active .sidebar-count {
+      background: rgba(53, 197, 244, 0.18);
+      color: var(--accent);
+    }
+    .sidebar-footer {
+      padding: 12px 16px;
+      border-top: 1px solid #161616;
+      font-size: 11px;
+      color: var(--text-muted);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      background: #222222;
+    }
+    .sidebar-footer-links {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+    a, button.link-btn {
+      color: var(--accent);
+      text-decoration: none;
+      background: none;
+      border: none;
+      padding: 0;
+      font-size: 11px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    a:hover, button.link-btn:hover { text-decoration: underline; background: none; border-color: transparent; }
+
+    .workspace-col {
+      flex: 1;
+      margin-left: var(--sidebar-w);
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+    }
+    header.sonarr-topbar {
+      height: var(--topbar-h);
+      background: var(--topbar-bg);
+      border-bottom: 1px solid #161616;
+      padding: 0 22px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      position: sticky;
+      top: 0;
+      z-index: 15;
+    }
+    .topbar-search-wrap {
+      flex: 1;
+      max-width: 460px;
+      display: flex;
+      align-items: center;
+    }
+    .topbar-search-wrap input[type="search"] {
+      width: 100%;
+      background: #1c1c1c;
+      border: 1px solid #3c3c3c;
+      border-radius: 4px;
+      padding: 7px 12px;
+      font-size: 13px;
+      color: var(--text);
+    }
+    .topbar-search-wrap input[type="search"]:focus {
+      outline: none;
+      border-color: var(--accent);
+    }
+    section.status-strip {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+      padding: 9px 22px;
+      background: #242424;
+      border-bottom: 1px solid #181818;
+      font-size: 12px;
+    }
+
     .pill {
       display: inline-flex;
       align-items: center;
       gap: 5px;
       padding: 2px 8px;
-      border-radius: 999px;
-      font-size: 12px;
-      font-weight: 600;
+      border-radius: 3px;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.2px;
       background: var(--surface-alt);
       border: 1px solid var(--border);
       color: var(--text-muted);
     }
-    .pill.ok { color: var(--success); border-color: rgba(39,194,76,0.45); background: rgba(39,194,76,0.1); }
-    .pill.warn { color: var(--warn); border-color: rgba(240,173,78,0.45); background: rgba(240,173,78,0.1); }
-    .pill.danger { color: var(--danger); border-color: rgba(240,80,80,0.45); background: rgba(240,80,80,0.1); }
-    .pill.info { color: var(--accent); border-color: rgba(53,197,244,0.45); background: rgba(53,197,244,0.1); }
+    .pill.ok { color: #4ade80; border-color: rgba(39,194,76,0.35); background: rgba(39,194,76,0.14); }
+    .pill.warn { color: var(--warn); border-color: rgba(240,173,78,0.38); background: rgba(240,173,78,0.14); }
+    .pill.danger { color: #f87171; border-color: rgba(240,80,80,0.35); background: rgba(240,80,80,0.14); }
+    .pill.info { color: var(--accent); border-color: rgba(53,197,244,0.38); background: rgba(53,197,244,0.14); }
 
     .toolbar {
       display: flex;
@@ -78,33 +258,35 @@
     button, .btn {
       background: var(--surface-alt);
       color: var(--text);
-      border: 1px solid var(--border);
+      border: 1px solid #454545;
       border-radius: var(--radius);
-      padding: 7px 12px;
+      padding: 7px 13px;
       font-size: 13px;
-      font-weight: 500;
+      font-weight: 600;
       cursor: pointer;
       display: inline-flex;
       align-items: center;
       gap: 6px;
-      transition: background 0.15s, border-color 0.15s;
+      transition: filter 0.12s ease, background 0.12s ease;
     }
-    button:hover { background: #363636; border-color: #555; }
-    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    button:hover { background: #3b3b3b; }
+    button:disabled { opacity: 0.48; cursor: not-allowed; filter: none; }
     .btn-primary { background: var(--accent-2); border-color: var(--accent-2); color: #fff; }
     .btn-primary:hover { background: #4a8be0; }
-    .btn-accent { background: var(--accent); border-color: var(--accent); color: #111; font-weight: 600; }
+    .btn-accent { background: var(--accent); border-color: var(--accent); color: #111; font-weight: 700; }
     .btn-accent:hover { background: #26b4e3; }
-    .btn-success { background: var(--success); border-color: var(--success); color: #111; font-weight: 600; }
+    .btn-success { background: var(--success); border-color: var(--success); color: #fff; font-weight: 600; }
+    .btn-success:hover { filter: brightness(1.08); }
     .btn-warn { background: var(--warn); border-color: var(--warn); color: #111; font-weight: 600; }
     .btn-danger { background: var(--danger); border-color: var(--danger); color: #fff; }
-    .btn-sm { padding: 4px 8px; font-size: 12px; }
+    .btn-sm { padding: 5px 10px; font-size: 12px; }
 
     #progressBanner {
       display: none;
-      background: #1d2b35;
-      border-bottom: 1px solid rgba(53,197,244,0.4);
-      padding: 8px 20px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      border-left: 3px solid var(--accent);
+      padding: 10px 22px;
       align-items: center;
       justify-content: space-between;
       gap: 12px;
@@ -125,33 +307,10 @@
       transition: width 0.25s ease;
     }
 
-    nav.tabs {
-      display: flex;
-      gap: 4px;
-      padding: 10px 20px 0;
-      border-bottom: 1px solid var(--border);
-      background: var(--surface);
-      overflow-x: auto;
-    }
-    nav.tabs button {
-      border: none;
-      border-bottom: 2px solid transparent;
-      border-radius: 0;
-      background: transparent;
-      padding: 10px 14px;
-      color: var(--text-muted);
-      font-weight: 600;
-    }
-    nav.tabs button:hover { color: var(--text); }
-    nav.tabs button.active {
-      color: var(--accent);
-      border-bottom-color: var(--accent);
-    }
-
-    main {
-      padding: 18px 20px 48px;
-      max-width: 1480px;
-      margin: 0 auto;
+    main.sonarr-main {
+      padding: 20px 24px 48px;
+      width: 100%;
+      max-width: none;
     }
     section.panel { display: none; }
     section.panel.active { display: block; }
@@ -160,24 +319,100 @@
       background: var(--surface);
       border: 1px solid var(--border);
       border-radius: var(--radius);
-      padding: 14px 16px;
-      margin-bottom: 14px;
+      padding: 16px 18px;
+      margin-bottom: 16px;
     }
     .card-header {
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 12px;
-      margin-bottom: 10px;
+      margin-bottom: 12px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--border);
       flex-wrap: wrap;
     }
     .card-header h2, .card-header h3 {
       margin: 0;
       font-size: 16px;
       font-weight: 600;
+      color: #fff;
     }
     .muted { color: var(--text-muted); font-size: 12px; }
     .mono { font-family: Consolas, "Cascadia Code", monospace; font-size: 12px; word-break: break-all; }
+
+    /* Radarr-Style Duplicate Cards */
+    article.dup-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-left: 3px solid var(--accent);
+      border-radius: 4px;
+      padding: 15px 16px;
+      margin-bottom: 14px;
+    }
+    .dup-header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 12px;
+      padding-bottom: 8px;
+      border-bottom: 1px solid var(--border);
+    }
+    .dup-title { margin: 0; font-size: 15px; font-weight: 600; color: #fff; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .file-row {
+      display: grid;
+      grid-template-columns: 128px 1fr auto;
+      gap: 12px;
+      align-items: center;
+      padding: 9px 12px;
+      border-radius: 4px;
+      margin-bottom: 8px;
+      background: #1d1d1d;
+      border-left: 3px solid var(--border);
+    }
+    .file-row.winner { border-left-color: var(--success); }
+    .file-row.loser { border-left-color: var(--danger); }
+    .file-path {
+      font-family: Consolas, monospace;
+      font-size: 12px;
+      color: var(--text-muted);
+      word-break: break-all;
+    }
+    .file-specs { font-size: 13px; margin-top: 3px; color: var(--text); }
+    .score-pill {
+      font-size: 12px;
+      font-weight: 700;
+      padding: 4px 10px;
+      border-radius: 3px;
+      background: var(--surface-alt);
+      white-space: nowrap;
+    }
+    .rename-preview {
+      background: rgba(53, 197, 244, 0.06);
+      border: 1px solid rgba(53, 197, 244, 0.25);
+      border-radius: 4px;
+      padding: 8px 12px;
+      margin-top: 6px;
+      font-size: 12px;
+    }
+    .rename-preview code {
+      font-family: Consolas, monospace;
+      color: var(--accent);
+      word-break: break-all;
+    }
+    .action-bar {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      margin-top: 10px;
+      padding-top: 10px;
+      border-top: 1px solid #323232;
+      font-size: 13px;
+    }
 
     table {
       width: 100%;
@@ -193,41 +428,45 @@
     th { color: var(--text-muted); font-weight: 600; font-size: 12px; text-transform: uppercase; }
     tr:hover td { background: rgba(255,255,255,0.02); }
 
-    .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+    .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
     .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
     @media (max-width: 900px) { .grid-2, .grid-3 { grid-template-columns: 1fr; } }
 
     .form-row { display: flex; flex-direction: column; gap: 4px; margin-bottom: 10px; }
     .form-row label { font-size: 12px; color: var(--text-muted); font-weight: 600; }
-    input[type="text"], input[type="password"], input[type="number"], select, textarea {
-      background: #1a1a1a;
+    input[type="text"], input[type="search"], input[type="password"], input[type="number"], select, textarea {
+      background: #1b1b1b;
       color: var(--text);
-      border: 1px solid var(--border);
+      border: 1px solid #404040;
       border-radius: var(--radius);
-      padding: 7px 10px;
+      padding: 8px 11px;
       font-size: 13px;
       width: 100%;
+    }
+    input:focus, select:focus, textarea:focus {
+      outline: none;
+      border-color: var(--accent);
     }
     .input-group { display: flex; gap: 6px; align-items: center; }
     .input-group input { flex: 1; }
     .checkbox-row { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; cursor: pointer; }
 
     dialog {
-      background: var(--surface);
+      background: #252525;
       color: var(--text);
-      border: 1px solid var(--border);
-      border-radius: 8px;
+      border: 1px solid #444;
+      border-radius: 4px;
       padding: 0;
-      width: min(760px, 94vw);
+      width: min(920px, 94vw);
       max-height: 90vh;
-      box-shadow: 0 20px 60px rgba(0,0,0,0.65);
+      box-shadow: 0 20px 55px rgba(0,0,0,0.78);
     }
-    dialog::backdrop { background: rgba(0,0,0,0.72); }
+    dialog::backdrop { background: rgba(0,0,0,0.72); backdrop-filter: blur(2px); }
     dialog.modal-full {
-      width: 96vw;
-      height: 92vh;
+      width: calc(100vw - 24px);
+      height: calc(100vh - 24px);
       max-width: none;
-      max-height: 92vh;
+      max-height: calc(100vh - 24px);
     }
     .modal-head {
       padding: 14px 18px;
@@ -235,17 +474,17 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      background: #1e1e1e;
+      background: #222;
     }
-    .modal-head h3 { margin: 0; font-size: 16px; color: var(--accent); }
+    .modal-head h3 { margin: 0; font-size: 17px; font-weight: 600; color: var(--accent); }
     .modal-body {
-      padding: 16px 18px;
+      padding: 16px 20px;
       overflow-y: auto;
       max-height: calc(90vh - 115px);
     }
     dialog.modal-full .modal-body {
-      max-height: calc(92vh - 115px);
-      height: calc(92vh - 115px);
+      max-height: calc(100vh - 135px);
+      height: calc(100vh - 135px);
       display: flex;
       flex-direction: column;
       gap: 14px;
@@ -256,22 +495,22 @@
       display: flex;
       justify-content: flex-end;
       gap: 8px;
-      background: #1e1e1e;
+      background: #222;
     }
 
     .drive-pies {
       margin-top: auto;
       display: flex;
       justify-content: flex-end;
-      gap: 12px;
+      gap: 10px;
       flex-wrap: wrap;
       padding-top: 10px;
       border-top: 1px solid var(--border);
     }
     .pie-card {
-      background: var(--surface-alt);
-      border: 1px solid var(--border);
-      border-radius: var(--radius);
+      background: #1b1b1b;
+      border: 1px solid #383838;
+      border-radius: 6px;
       padding: 8px 12px;
       display: flex;
       align-items: center;
@@ -301,22 +540,6 @@
     .toast.warn { border-left-color: var(--warn); }
     .toast.err { border-left-color: var(--danger); }
 
-    footer {
-      border-top: 1px solid var(--border);
-      background: #1b1b1b;
-      padding: 10px 20px;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      font-size: 12px;
-      color: var(--text-muted);
-      position: fixed;
-      bottom: 0;
-      left: 0;
-      right: 0;
-    }
-    footer a { color: var(--accent); text-decoration: none; }
-    footer a:hover { text-decoration: underline; }
     .empty-state { text-align: center; padding: 32px 16px; color: var(--text-muted); }
     .folder-list { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 6px; }
     .folder-item {
@@ -324,57 +547,111 @@
       align-items: center;
       justify-content: space-between;
       gap: 10px;
-      padding: 8px 10px;
-      background: var(--surface-alt);
+      padding: 8px 12px;
+      background: #1d1d1d;
       border: 1px solid var(--border);
       border-radius: var(--radius);
     }
     .folder-item.ignored { opacity: 0.6; border-style: dashed; }
+
+    @media (max-width: 820px) {
+      aside.sonarr-sidebar { position: static; width: 100%; border-right: none; border-bottom: 1px solid #161616; }
+      .app-shell { flex-direction: column; }
+      .workspace-col { margin-left: 0; }
+      .file-row { grid-template-columns: 1fr; }
+    }
   </style>
 </head>
 <body>
-  <header>
-    <div class="brand">
-      <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#35c5f4" stroke-width="2" aria-hidden="true">
-        <rect x="2" y="4" width="20" height="14" rx="2"></rect>
-        <path d="M8 21h8M12 18v3"></path>
-        <circle cx="12" cy="11" r="2.5"></circle>
-      </svg>
-      <h1>Sonarr Companion</h1>
-      <span id="versionBadge" class="pill info">v1.0.0</span>
-      <span id="sonarrStatusBadge" class="pill">Sonarr: Not synced</span>
-      <span id="adminBadge" class="pill">Standard User</span>
-    </div>
-    <div class="toolbar">
-      <button id="btnSyncSonarr" type="button" class="btn-primary">Sync Sonarr</button>
-      <button id="btnRunScan" type="button" class="btn-accent">Scan All Drives</button>
-      <button id="btnOpenDrives" type="button">Drives &amp; Folders</button>
-      <button id="btnOpenJobs" type="button">Job Queue <span id="jobCountBadge" class="pill">0</span></button>
-      <button id="btnOpenSettings" type="button">Settings</button>
-    </div>
-  </header>
+  <div class="app-shell">
+    <!-- Radarr-Style Left Navigation Sidebar -->
+    <aside class="sonarr-sidebar" aria-label="Main navigation">
+      <div class="sidebar-brand">
+        <span class="brand-logo" aria-hidden="true">S</span>
+        <div>
+          <span class="brand-text">Sonarr</span>
+          <span class="brand-sub">Companion <span id="versionBadge">v1.0.0</span></span>
+        </div>
+      </div>
 
-  <div id="progressBanner" role="status" aria-live="polite">
-    <div>
-      <strong id="progressLabel">Working...</strong>
-      <span id="progressMessage" class="muted"></span>
-    </div>
-    <div class="progress-track"><div id="progressFill" class="progress-fill"></div></div>
-    <span id="progressPct" class="mono">0%</span>
-    <button id="btnCancelActiveJob" type="button" class="btn-sm btn-danger">Cancel</button>
-  </div>
+      <nav class="tabs sidebar-nav" role="tablist" aria-label="Primary sections">
+        <div class="nav-section-label">Library</div>
+        <button type="button" class="sidebar-item active" data-tab="duplicates">
+          <span>Duplicates</span>
+          <span id="tabDupCount" class="sidebar-count">0</span>
+        </button>
+        <button type="button" class="sidebar-item" data-tab="intake">
+          <span>Intake Triage</span>
+          <span id="tabIntakeCount" class="sidebar-count">0</span>
+        </button>
+        <button type="button" class="sidebar-item" data-tab="groups">
+          <span>Series Groupings</span>
+        </button>
+        <button type="button" class="sidebar-item" data-tab="routing">
+          <span>Routing Flows</span>
+        </button>
+        <button type="button" class="sidebar-item" data-tab="empty">
+          <span>Empty Pruning</span>
+          <span id="tabEmptyCount" class="sidebar-count">0</span>
+        </button>
+        <button id="btnOpenDrives" type="button" class="sidebar-item">
+          <span>Library &amp; Drives</span>
+        </button>
 
-  <nav class="tabs" role="tablist">
-    <button type="button" class="active" data-tab="duplicates">Duplicates <span id="tabDupCount" class="pill">0</span></button>
-    <button type="button" data-tab="intake">Intake Triage <span id="tabIntakeCount" class="pill">0</span></button>
-    <button type="button" data-tab="groups">Series Groupings</button>
-    <button type="button" data-tab="routing">Routing Flows</button>
-    <button type="button" data-tab="empty">Empty Pruning <span id="tabEmptyCount" class="pill">0</span></button>
-    <button type="button" data-tab="maintenance">Maintenance</button>
-    <button type="button" data-tab="quarantine">Quarantine</button>
-  </nav>
+        <div class="nav-section-label">System</div>
+        <button id="btnOpenJobs" type="button" class="sidebar-item">
+          <span>Job Queue</span>
+          <span id="jobCountBadge" class="sidebar-count">0</span>
+        </button>
+        <button type="button" class="sidebar-item" data-tab="quarantine">
+          <span>Quarantine</span>
+        </button>
+        <button type="button" class="sidebar-item" data-tab="maintenance">
+          <span>HDD Maintenance</span>
+        </button>
+        <button id="btnOpenSettings" type="button" class="sidebar-item">
+          <span>Settings</span>
+        </button>
+      </nav>
 
-  <main>
+      <div class="sidebar-footer">
+        <span>Windows 10/11 Pro &bull; Local-First</span>
+        <div class="sidebar-footer-links">
+          <button id="btnOpenAbout" type="button" class="link-btn">About / Privacy</button>
+          <a href="https://ko-fi.com/mrdiealotza" target="_blank" rel="noopener noreferrer">Donate</a>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main Workspace Column -->
+    <div class="workspace-col">
+      <header class="sonarr-topbar">
+        <div class="topbar-search-wrap">
+          <input id="globalSearchInput" type="search" placeholder="Filter duplicates, series, episodes, paths, or drives..." aria-label="Filter items">
+        </div>
+        <div class="toolbar">
+          <button id="btnSyncSonarr" type="button" class="btn-primary">Sync Sonarr</button>
+          <button id="btnRunScan" type="button" class="btn-accent">Scan All Drives</button>
+        </div>
+      </header>
+
+      <section class="status-strip" aria-label="System status">
+        <span id="sonarrStatusBadge" class="pill">Sonarr: Not synced</span>
+        <span id="adminBadge" class="pill">Standard User</span>
+        <span class="pill">127.0.0.1:8086 &bull; Zero Telemetry</span>
+      </section>
+
+      <div id="progressBanner" role="status" aria-live="polite">
+        <div>
+          <strong id="progressLabel">Working...</strong>
+          <span id="progressMessage" class="muted"></span>
+        </div>
+        <div class="progress-track"><div id="progressFill" class="progress-fill"></div></div>
+        <span id="progressPct" class="mono">0%</span>
+        <button id="btnCancelActiveJob" type="button" class="btn-sm btn-danger">Cancel</button>
+      </div>
+
+      <main class="sonarr-main">
     <!-- TAB 1: DUPLICATES -->
     <section id="panel-duplicates" class="panel active">
       <div class="card">
@@ -636,14 +913,9 @@
         <div id="quarantineContainer"></div>
       </div>
     </section>
-  </main>
-
-  <footer>
-    <div>100% Local-First • Bound to <code>127.0.0.1:8086</code> • Zero Telemetry</div>
-    <div>
-      <button id="btnOpenAbout" type="button" class="btn-sm">About / Privacy</button>
+      </main>
     </div>
-  </footer>
+  </div>
 
   <!-- FULL-FRAME DRIVES & FOLDERS MODAL -->
   <dialog id="dlgDrives" class="modal-full">
@@ -683,7 +955,7 @@
       <button type="button" class="btn-sm" data-close-dialog="dlgJobs">Close</button>
     </div>
     <div class="modal-body">
-      <div class="toolbar" style="justify-content:space-between; margin-bottom:12px;">
+      <div class="toolbar" style="justify-content:space-between; margin-bottom:10px;">
         <div class="toolbar">
           <button id="btnToggleJobSort" type="button" class="btn-sm">Newest First ↓</button>
           <label class="checkbox-row">
@@ -693,8 +965,22 @@
         </div>
         <div class="toolbar">
           <button id="btnCancelAllJobs" type="button" class="btn-sm btn-danger">Cancel All Active</button>
-          <button id="btnClearCompletedJobs" type="button" class="btn-sm">Clear Completed</button>
+          <button id="btnClearCompletedJobs" type="button" class="btn-sm" title="Removes completed, failed, cancelled, and deferred jobs">Clear Finished</button>
         </div>
+      </div>
+      <div class="toolbar" style="justify-content:space-between; margin-bottom:12px; padding:8px 10px; background:var(--panel-2); border:1px solid var(--border); border-radius:6px;">
+        <div class="toolbar" style="gap:8px;">
+          <label class="checkbox-row">
+            <input id="chkHungAutoPurge" type="checkbox" checked>
+            <span>Auto-purge hung jobs older than</span>
+          </label>
+          <input id="inpHungPurgeValue" type="number" min="1" max="8760" value="24" style="width:72px;">
+          <select id="selHungPurgeUnit" style="width:96px;">
+            <option value="hours">Hours</option>
+            <option value="days">Days</option>
+          </select>
+        </div>
+        <button id="btnPurgeHungJobs" type="button" class="btn-sm btn-warn" title="Immediately cancel and remove queued/running jobs older than the configured threshold">Purge Hung Now</button>
       </div>
       <div id="jobsListContainer"></div>
       <hr style="border-color:var(--border); margin:16px 0;">
@@ -779,9 +1065,17 @@
             <input id="inpMinEpisodeMb" type="number" min="1" max="20000" value="45">
           </div>
         </div>
-        <label class="checkbox-row">
+        <label class="checkbox-row" style="margin-bottom:6px;">
           <input id="chkAutoRegister" type="checkbox">
           <span>Auto-register unmapped series in Sonarr via lookup (searchForMissingEpisodes: false)</span>
+        </label>
+        <label class="checkbox-row" style="margin-bottom:6px;">
+          <input id="chkAutoPurgeEmptyIntake" type="checkbox" checked>
+          <span>Automatically purge Download / Intake subfolders with no video media files during scans</span>
+        </label>
+        <label class="checkbox-row">
+          <input id="chkUseSonarrQualityProfiles" type="checkbox" checked>
+          <span>Use Sonarr Quality Profiles &amp; Custom Formats for Duplicate Scoring</span>
         </label>
       </div>
 
@@ -896,9 +1190,22 @@
     }
 
     // ---- Health & Polling ----
+    let activeServerInstanceId = null;
+
+    function checkServerInstanceReload(instanceId) {
+      if (!instanceId) return false;
+      if (activeServerInstanceId && activeServerInstanceId !== instanceId) {
+        window.location.reload();
+        return true;
+      }
+      activeServerInstanceId = instanceId;
+      return false;
+    }
+
     async function refreshHealth() {
       try {
         const h = await api("/api/health");
+        if (checkServerInstanceReload(h.server_instance_id)) return;
         $("versionBadge").textContent = h.version;
         $("sonarrStatusBadge").textContent = h.sonarr_synced_at
           ? `Sonarr: ${h.sonarr_series_count} series`
@@ -912,10 +1219,18 @@
     async function refreshJobs() {
       try {
         const data = await api("/api/jobs");
+        if (checkServerInstanceReload(data.server_instance_id)) return;
         state.jobs = data;
         $("jobCountBadge").textContent = String(data.active_count + (data.retry_queue ? data.retry_queue.length : 0));
         $("btnToggleJobSort").textContent = data.sort_order === "oldest" ? "Oldest First ↑" : "Newest First ↓";
         $("chkJobAutoClear").checked = Boolean(data.auto_clear);
+        if (document.activeElement !== $("inpHungPurgeValue")) {
+          $("inpHungPurgeValue").value = String(data.hung_purge_value || 24);
+        }
+        if (document.activeElement !== $("selHungPurgeUnit")) {
+          $("selHungPurgeUnit").value = data.hung_purge_unit === "days" ? "days" : "hours";
+        }
+        $("chkHungAutoPurge").checked = data.hung_auto_purge !== false;
 
         const running = (data.jobs || []).find((j) => j.status === "running" || j.status === "queued");
         const banner = $("progressBanner");
@@ -949,36 +1264,123 @@
       }
     }
 
+    function fmtProfileEvalBadge(pe) {
+      if (!pe) return "";
+      const allowPill = pe.allowed
+        ? '<span class="pill ok">Allowed</span>'
+        : '<span class="pill danger">Disallowed</span>';
+      const cfSign = pe.total_cf_score > 0 ? "+" : "";
+      const cfCls = pe.total_cf_score > 0 ? "ok" : pe.total_cf_score < 0 ? "danger" : "info";
+      const breakdown = (pe.matched_formats || []).map((f) => `${f.name} ${f.score > 0 ? "+" : ""}${f.score}`).join(", ");
+      const cfText = `CF Score: ${cfSign}${pe.total_cf_score}${breakdown ? " [" + breakdown + "]" : ""}`;
+      const minWarn = pe.meets_min_format_score === false ? ` <span class="pill warn">Below Min (${pe.min_format_score})</span>` : "";
+      return `<div style="margin-top:3px; display:flex; flex-wrap:wrap; gap:4px; align-items:center;">${allowPill} <span class="pill ${cfCls}">${esc(cfText)}</span>${minWarn}</div>`;
+    }
+
+    function getDriveTag(pathStr) {
+      const m = String(pathStr || "").match(/^([A-Za-z]:)/);
+      return m ? m[1].toUpperCase() : "DRIVE";
+    }
+
     function renderDuplicates() {
-      const list = state.scan.duplicates || [];
+      const allList = state.scan.duplicates || [];
       const el = $("duplicatesContainer");
-      if (!list.length) {
+      if (!allList.length) {
         el.innerHTML = '<div class="empty-state">No multi-drive episode duplicates detected. Click <strong>Scan All Drives</strong> to scan.</div>';
         return;
       }
-      let html = '<table><thead><tr><th>Series / Episode</th><th>Winner (Promote)</th><th>Inferior Duplicates (Quarantine)</th><th>Status</th><th>Action</th></tr></thead><tbody>';
-      for (const d of list) {
-        const badges = [];
-        if (d.any_seeding) badges.push('<span class="pill warn">SEEDING</span>');
-        if (d.any_locked) badges.push('<span class="pill danger">LOCKED</span>');
-        if (!badges.length) badges.push('<span class="pill ok">READY</span>');
-        const losersHtml = (d.losers || []).map((l) =>
-          `<div class="mono">${esc(l.filename)} <span class="pill">${esc(l.quality.quality_label)}</span> (${fmtBytes(l.size_bytes)})</div>`
-        ).join("");
-        html += `<tr>
-          <td><strong>${esc(d.series_title)}</strong><div class="pill info">${esc(d.episode_key)}</div></td>
-          <td>
-            <div class="mono">${esc(d.winner.filename)}</div>
-            <div class="muted">${esc(d.winner.quality.quality_label)} • Score ${d.winner.quality.score} • ${fmtBytes(d.winner.size_bytes)}</div>
-            <div class="muted mono">→ ${esc(d.target_path)}</div>
-          </td>
-          <td>${losersHtml}</td>
-          <td>${badges.join(" ")}</td>
-          <td><button type="button" class="btn-sm btn-success" data-approve-dup="${esc(d.id)}">Approve</button></td>
-        </tr>`;
+      const q = ($("globalSearchInput") ? $("globalSearchInput").value : "").trim().toLowerCase();
+      const list = q
+        ? allList.filter((d) => {
+            const hay = [
+              d.series_title,
+              d.episode_key,
+              d.quality_profile_name || "",
+              d.winner ? d.winner.path : "",
+              d.target_path || "",
+              ...(d.losers || []).map((l) => l.path || "")
+            ].join(" ").toLowerCase();
+            return hay.includes(q);
+          })
+        : allList;
+
+      if (!list.length) {
+        el.innerHTML = `<div class="empty-state">No duplicate episodes match "<strong>${esc(q)}</strong>".</div>`;
+        return;
       }
-      html += "</tbody></table>";
-      el.innerHTML = html;
+
+      el.innerHTML = list.map((d) => {
+        const w = d.winner;
+        const statusBadges = [];
+        if (d.any_seeding) statusBadges.push('<span class="pill warn">SEEDING</span>');
+        if (d.any_locked) statusBadges.push('<span class="pill danger">LOCKED</span>');
+        if (!statusBadges.length) statusBadges.push('<span class="pill ok">READY</span>');
+
+        const profileBadge = d.quality_profile_name
+          ? `<span class="pill ok">Profile: ${esc(d.quality_profile_name)}</span>`
+          : "";
+
+        const losersHtml = (d.losers || []).map((l) => `
+          <div class="file-row loser">
+            <div class="toolbar" style="gap:4px;">
+              <span class="pill danger">QUARANTINE</span>
+              <span class="pill info">${esc(getDriveTag(l.path))}</span>
+              ${l.seeding ? '<span class="pill warn">SEEDING</span>' : ""}
+              ${l.locked ? '<span class="pill danger">LOCKED</span>' : ""}
+            </div>
+            <div>
+              <div class="file-path">[${esc(String(l.role || "library").toUpperCase())}] ${esc(l.path || l.filename)}</div>
+              <div class="file-specs">${esc(l.quality.quality_label)} &bull; ${fmtBytes(l.size_bytes)}</div>
+              ${fmtProfileEvalBadge(l.profile_eval)}
+            </div>
+            <div class="score-pill" style="color:var(--danger);">Score ${l.quality.score}</div>
+          </div>
+        `).join("");
+
+        return `
+          <article class="dup-card">
+            <div class="dup-header">
+              <h3 class="dup-title">
+                <span>${esc(d.series_title)}</span>
+                <span class="pill info">${esc(d.episode_key)}</span>
+              </h3>
+              <div class="toolbar">
+                ${profileBadge}
+                <span class="pill">${1 + (d.losers || []).length} Copies</span>
+                ${statusBadges.join("")}
+              </div>
+            </div>
+
+            <div class="file-row winner">
+              <div class="toolbar" style="gap:4px;">
+                <span class="pill ok">KEEP (BEST)</span>
+                <span class="pill info">${esc(getDriveTag(w.path))}</span>
+                ${w.seeding ? '<span class="pill warn">SEEDING</span>' : ""}
+                ${w.locked ? '<span class="pill danger">LOCKED</span>' : ""}
+              </div>
+              <div>
+                <div class="file-path">[${esc(String(w.role || "library").toUpperCase())}] ${esc(w.path || w.filename)}</div>
+                <div class="file-specs">${esc(w.quality.quality_label)} &bull; ${fmtBytes(w.size_bytes)}</div>
+                ${fmtProfileEvalBadge(w.profile_eval)}
+              </div>
+              <div class="score-pill" style="color:var(--success);">Score ${w.quality.score}</div>
+            </div>
+
+            ${losersHtml}
+
+            <div class="rename-preview">
+              <strong>Target Destination:</strong> <code>${esc(d.target_path)}</code>
+            </div>
+
+            <div class="action-bar">
+              <div class="muted">${d.any_seeding || d.any_locked ? "Locked or seeding copy detected — clicking Approve will queue it to the automatic Retry Schedule." : "Promote winning copy and safely quarantine inferior duplicate(s)."}</div>
+              <button type="button" class="btn-sm ${d.any_seeding || d.any_locked ? "btn-warn" : "btn-success"}" data-approve-dup="${esc(d.id)}">
+                ${d.any_seeding || d.any_locked ? "Approve &amp; Schedule Retry" : "Approve Safe Swap"}
+              </button>
+            </div>
+          </article>
+        `;
+      }).join("");
     }
 
     function renderIntake() {
@@ -1379,8 +1781,16 @@
           jobs.map((j) => {
             const cls = j.status === "completed" ? "ok" : j.status === "failed" ? "danger" : (j.status === "deferred" || j.status === "cancelled") ? "warn" : "info";
             const canCancel = j.status === "queued" || j.status === "running";
-            const act = canCancel ? `<button type="button" class="btn-sm btn-danger" data-cancel-job="${esc(j.id)}">Cancel</button>` : "";
-            return `<tr><td><strong>${esc(j.label)}</strong></td><td><span class="pill ${cls}">${esc(j.status)}</span></td><td>${Math.round(j.progress || 0)}%</td><td class="muted">${esc(j.message)}</td><td>${act}</td></tr>`;
+            const actions = [];
+            if (canCancel) {
+              actions.push(`<button type="button" class="btn-sm btn-danger" data-cancel-job="${esc(j.id)}">Cancel</button>`);
+            } else {
+              if (j.can_retry) {
+                actions.push(`<button type="button" class="btn-sm btn-primary" data-retry-job="${esc(j.id)}">Retry</button>`);
+              }
+              actions.push(`<button type="button" class="btn-sm" data-delete-job="${esc(j.id)}">Remove</button>`);
+            }
+            return `<tr><td><strong>${esc(j.label)}</strong></td><td><span class="pill ${cls}">${esc(j.status)}</span></td><td>${Math.round(j.progress || 0)}%</td><td class="muted">${esc(j.message)}</td><td class="toolbar">${actions.join("")}</td></tr>`;
           }).join("") + "</tbody></table>"
         : '<div class="empty-state">No jobs in queue.</div>';
 
@@ -1440,16 +1850,24 @@
       $("selQuarantineMode").value = c.quarantine_mode || "recycle_bin";
       $("inpMinEpisodeMb").value = c.min_episode_mb || 45;
       $("chkAutoRegister").checked = Boolean(c.auto_register_unmapped);
+      $("chkAutoPurgeEmptyIntake").checked = c.auto_purge_empty_intake !== false;
+      $("chkUseSonarrQualityProfiles").checked = c.use_sonarr_quality_profiles !== false;
       $("updateCheckResult").textContent = "";
     }
 
     // ---- Event Wiring (Zero Inline Handlers) ----
     document.addEventListener("DOMContentLoaded", () => {
+      // Global search filter
+      $("globalSearchInput").addEventListener("input", () => {
+        renderDuplicates();
+        renderIntake();
+      });
+
       // Tab switching
       document.querySelector("nav.tabs").addEventListener("click", (e) => {
         const btn = e.target.closest("button[data-tab]");
         if (!btn) return;
-        document.querySelectorAll("nav.tabs button").forEach((b) => b.classList.remove("active"));
+        document.querySelectorAll("nav.tabs button[data-tab]").forEach((b) => b.classList.remove("active"));
         document.querySelectorAll("section.panel").forEach((p) => p.classList.remove("active"));
         btn.classList.add("active");
         const tab = btn.dataset.tab;
@@ -1846,14 +2264,35 @@
         } catch (err) { toast(err.message, "err"); }
       });
       $("jobsListContainer").addEventListener("click", async (e) => {
-        const btn = e.target.closest("[data-cancel-job]");
-        if (!btn) return;
-        try {
-          await api("/api/jobs/cancel", "POST", { id: btn.dataset.cancelJob });
-          toast("Job cancellation requested.", "warn");
-          await refreshJobs();
-          renderJobsModal();
-        } catch (err) { toast(err.message, "err"); }
+        const cancelBtn = e.target.closest("[data-cancel-job]");
+        if (cancelBtn) {
+          try {
+            await api("/api/jobs/cancel", "POST", { id: cancelBtn.dataset.cancelJob });
+            toast("Job cancellation requested.", "warn");
+            await refreshJobs();
+            renderJobsModal();
+          } catch (err) { toast(err.message, "err"); }
+          return;
+        }
+        const retryBtn = e.target.closest("[data-retry-job]");
+        if (retryBtn) {
+          try {
+            await api("/api/jobs/retry", "POST", { id: retryBtn.dataset.retryJob });
+            toast("Job queued for retry.", "ok");
+            await refreshJobs();
+            renderJobsModal();
+          } catch (err) { toast(err.message, "err"); }
+          return;
+        }
+        const delBtn = e.target.closest("[data-delete-job]");
+        if (delBtn) {
+          try {
+            await api("/api/jobs/delete", "POST", { id: delBtn.dataset.deleteJob });
+            toast("Job removed from queue.", "info");
+            await refreshJobs();
+            renderJobsModal();
+          } catch (err) { toast(err.message, "err"); }
+        }
       });
       $("btnToggleJobSort").addEventListener("click", async () => {
         const next = state.jobs.sort_order === "oldest" ? "newest" : "oldest";
@@ -1867,9 +2306,40 @@
         renderJobsModal();
       });
       $("btnClearCompletedJobs").addEventListener("click", async () => {
-        await api("/api/jobs/clear", "POST", {});
-        await refreshJobs();
-        renderJobsModal();
+        try {
+          const r = await api("/api/jobs/clear", "POST", {});
+          toast(`Cleared ${r.removed || 0} finished/failed job(s).`, "info");
+          await refreshJobs();
+          renderJobsModal();
+        } catch (err) { toast(err.message, "err"); }
+      });
+      const saveHungPurgePrefs = async () => {
+        const val = Math.max(1, Math.floor(Number($("inpHungPurgeValue").value || 24)) || 24);
+        const unit = $("selHungPurgeUnit").value === "days" ? "days" : "hours";
+        const auto = $("chkHungAutoPurge").checked;
+        await api("/api/config", "POST", {
+          job_hung_purge_value: val,
+          job_hung_purge_unit: unit,
+          job_hung_auto_purge: auto,
+        });
+      };
+      $("chkHungAutoPurge").addEventListener("change", async () => {
+        try {
+          await saveHungPurgePrefs();
+          toast($("chkHungAutoPurge").checked ? "Auto-purge for hung jobs enabled." : "Auto-purge for hung jobs disabled.", "info");
+        } catch (err) { toast(err.message, "err"); }
+      });
+      $("inpHungPurgeValue").addEventListener("change", () => saveHungPurgePrefs().catch((err) => toast(err.message, "err")));
+      $("selHungPurgeUnit").addEventListener("change", () => saveHungPurgePrefs().catch((err) => toast(err.message, "err")));
+      $("btnPurgeHungJobs").addEventListener("click", async () => {
+        try {
+          const val = Math.max(1, Math.floor(Number($("inpHungPurgeValue").value || 24)) || 24);
+          const unit = $("selHungPurgeUnit").value === "days" ? "days" : "hours";
+          const r = await api("/api/jobs/purge_hung", "POST", { value: val, unit });
+          toast(`Purged ${r.purged || 0} hung job(s) older than ${r.value} ${r.unit}.`, r.purged ? "warn" : "info");
+          await refreshJobs();
+          renderJobsModal();
+        } catch (err) { toast(err.message, "err"); }
       });
       $("retryQueueContainer").addEventListener("click", async (e) => {
         const rn = e.target.closest("[data-retry-now]");
@@ -1945,7 +2415,9 @@
             default_staging_folder: $("inpStagingFolder").value,
             quarantine_mode: $("selQuarantineMode").value,
             min_episode_mb: Number($("inpMinEpisodeMb").value || 45),
-            auto_register_unmapped: $("chkAutoRegister").checked
+            auto_register_unmapped: $("chkAutoRegister").checked,
+            auto_purge_empty_intake: $("chkAutoPurgeEmptyIntake").checked,
+            use_sonarr_quality_profiles: $("chkUseSonarrQualityProfiles").checked
           });
           $("dlgSettings").close();
           toast("Settings saved.", "ok");
@@ -1962,14 +2434,31 @@
         } catch (e) { $("updateCheckResult").textContent = "Check failed: " + e.message; }
       });
 
+      // Auto-sync with Sonarr on dashboard load if configured and not yet synced
+      async function autoSyncSonarrOnLoad() {
+        try {
+          const [h, cfg] = await Promise.all([api("/api/health"), api("/api/config")]);
+          if (h.sonarr_synced_at) return;
+          if (!cfg.sonarr_url || !cfg.sonarr_api_key_set) return;
+          $("sonarrStatusBadge").textContent = "Sonarr: Syncing...";
+          $("sonarrStatusBadge").className = "pill info";
+          const r = await api("/api/sonarr/sync", "POST", {});
+          await refreshHealth();
+          toast(`Auto-synced Sonarr ${r.version}: ${r.series_count} series.`, "ok");
+        } catch (_) {
+          await refreshHealth();
+        }
+      }
+
       // Initial load + periodic polling
       refreshHealth();
       refreshScanResults();
       refreshJobs();
+      autoSyncSonarrOnLoad();
       setInterval(() => {
         refreshJobs();
         if (state.jobs.active_count > 0) refreshScanResults();
-      }, 2500);
+      }, 2000);
     });
   </script>
 </body>

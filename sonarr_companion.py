@@ -53,6 +53,13 @@ APP_NAME = "Sonarr Companion"
 APP_VERSION = "v1.0.0"
 BIND_HOST = "127.0.0.1"
 BIND_PORT = 8086
+SERVER_INSTANCE_ID = f"{os.getpid()}-{int(time.time() * 1000)}"
+_CLIENT_CONNECTED_EVENT = threading.Event()
+PEER_APP_NAME = "Radarr Companion"
+PEER_HOST = "127.0.0.1"
+PEER_PORT = 8085
+PEER_BASE_URL = f"http://{PEER_HOST}:{PEER_PORT}"
+PEER_SCAN_MUTEX_NAME = "Local\\ArrCompanion_DiskScan_Mutex"
 IS_FROZEN = bool(getattr(sys, "frozen", False))
 BASE_DIR = pathlib.Path(sys.executable).resolve().parent if IS_FROZEN else pathlib.Path(__file__).resolve().parent
 RESOURCE_DIR = pathlib.Path(getattr(sys, "_MEIPASS", BASE_DIR)) if IS_FROZEN else BASE_DIR
@@ -64,18 +71,37 @@ LOGGER = logging.getLogger("sonarr_companion")
 
 
 LOG_RETENTION_DAYS = 2
+_LOG_LINE_TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\b")
 
 
 def _prune_old_logs(max_age_days: int = LOG_RETENTION_DAYS) -> None:
-    cutoff = time.time() - (max_age_days * 86400)
+    cutoff_ts = time.time() - (max_age_days * 86400)
+    cutoff_dt = datetime.datetime.now() - datetime.timedelta(days=max_age_days)
     try:
         for p in BASE_DIR.glob("sonarr_companion.log*"):
             try:
-                if p.is_file() and p.stat().st_mtime < cutoff:
-                    if p == LOG_PATH:
-                        p.write_text("", encoding="utf-8")
-                    else:
+                if not p.is_file():
+                    continue
+                if p != LOG_PATH:
+                    if p.stat().st_mtime < cutoff_ts:
                         p.unlink(missing_ok=True)
+                    continue
+                # Line-level retention pruning on active logfile
+                lines = p.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
+                kept: List[str] = []
+                keep_current = True
+                for line in lines:
+                    m = _LOG_LINE_TS_RE.match(line)
+                    if m:
+                        try:
+                            line_dt = datetime.datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S")
+                            keep_current = line_dt >= cutoff_dt
+                        except ValueError:
+                            keep_current = True
+                    if keep_current:
+                        kept.append(line)
+                if len(kept) < len(lines):
+                    p.write_text("".join(kept), encoding="utf-8")
             except OSError:
                 continue
     except OSError:
@@ -159,6 +185,7 @@ _SONARR_CACHE: Dict[str, Any] = {
     "naming": {},
     "tags": [],
     "quality_profiles": [],
+    "custom_formats": [],
     "custom_filters": [],
 }
 
@@ -175,6 +202,7 @@ _SCAN_RESULTS: Dict[str, Any] = {
         "stranded_items": 0,
         "empty_folders": 0,
         "stale_season_folders": 0,
+        "intake_purged": 0,
     },
 }
 
@@ -189,6 +217,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "quarantine_mode": "recycle_bin",  # recycle_bin | folder
     "min_episode_mb": 45,
     "auto_register_unmapped": False,
+    "auto_purge_empty_intake": True,
+    "use_sonarr_quality_profiles": True,
     "torrent_client": "none",  # none | qbittorrent | transmission | deluge
     "torrent_url": "http://127.0.0.1:8080",
     "torrent_username": "",
@@ -197,6 +227,9 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "skip_zero_kb_series": True,
     "job_sort_order": "newest",  # newest | oldest
     "job_auto_clear": False,
+    "job_hung_purge_value": 24,
+    "job_hung_purge_unit": "hours",  # hours | days
+    "job_hung_auto_purge": True,
     "defrag_schedule": "off",  # off | daily | weekly | biweekly | monthly
     "defrag_contig_path": "",
     "defrag_last_run": "",
@@ -659,6 +692,248 @@ def update_job(
                     conn.commit()
         finally:
             conn.close()
+    with LOCAL_SCAN_LOCK:
+        if LOCAL_SCAN_STATE.get("job_id") == job_id:
+            if progress is not None:
+                LOCAL_SCAN_STATE["progress"] = int(round(max(0.0, min(100.0, float(progress)))))
+            if message is not None:
+                LOCAL_SCAN_STATE["status"] = str(message)
+
+
+# ---------------------------------------------------------------------------
+# Cross-App Peer Disk Scan Coordination (Sonarr Companion <-> Radarr Companion)
+# ---------------------------------------------------------------------------
+
+LOCAL_SCAN_LOCK = threading.Lock()
+_LOCAL_SCAN_FALLBACK_LOCK = threading.Lock()
+PEER_WAKE_EVENT = threading.Event()
+LOCAL_SCAN_STATE: Dict[str, Any] = {
+    "active": False,
+    "waiting_for_peer": False,
+    "job_id": None,
+    "status": "Idle",
+    "progress": 0,
+    "started_at": 0.0,
+}
+
+_WIN_MUTEX_API_READY = False
+if os.name == "nt":
+    try:
+        _k32 = ctypes.windll.kernel32
+        _k32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.wintypes.BOOL, ctypes.wintypes.LPCWSTR]
+        _k32.CreateMutexW.restype = ctypes.wintypes.HANDLE
+        _k32.WaitForSingleObject.argtypes = [ctypes.wintypes.HANDLE, ctypes.wintypes.DWORD]
+        _k32.WaitForSingleObject.restype = ctypes.wintypes.DWORD
+        _k32.ReleaseMutex.argtypes = [ctypes.wintypes.HANDLE]
+        _k32.ReleaseMutex.restype = ctypes.wintypes.BOOL
+        _k32.CloseHandle.argtypes = [ctypes.wintypes.HANDLE]
+        _k32.CloseHandle.restype = ctypes.wintypes.BOOL
+        _WIN_MUTEX_API_READY = True
+    except Exception:
+        _WIN_MUTEX_API_READY = False
+
+
+def get_local_scan_status_payload() -> Dict[str, Any]:
+    """Returns a thread-safe snapshot of this app's local disk scan state for peer IPC."""
+    with LOCAL_SCAN_LOCK:
+        return {
+            "app": APP_NAME,
+            "version": APP_VERSION,
+            "pid": os.getpid(),
+            "port": BIND_PORT,
+            "scan_active": bool(LOCAL_SCAN_STATE.get("active")),
+            "waiting_for_peer": bool(LOCAL_SCAN_STATE.get("waiting_for_peer")),
+            "scan_job_id": LOCAL_SCAN_STATE.get("job_id"),
+            "scan_status": str(LOCAL_SCAN_STATE.get("status") or "Idle"),
+            "scan_progress": int(LOCAL_SCAN_STATE.get("progress") or 0),
+            "scan_started_at": float(LOCAL_SCAN_STATE.get("started_at") or 0.0),
+        }
+
+
+def query_peer_scan_status(peer_url: Optional[str] = None, timeout: float = 0.8) -> Optional[Dict[str, Any]]:
+    """Queries the sibling companion app over loopback HTTP to check if a disk scan is active."""
+    base = (peer_url or PEER_BASE_URL).rstrip("/")
+    req = urllib.request.Request(f"{base}/api/peer/scan_status", method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if resp.status == 200:
+                data = json.loads(resp.read().decode("utf-8", errors="replace") or "{}")
+                if isinstance(data, dict) and "scan_active" in data:
+                    return data
+    except Exception:
+        return None
+    return None
+
+
+def notify_peer_scan_event(event_name: str, peer_url: Optional[str] = None, timeout: float = 0.6) -> None:
+    """Sends a non-blocking loopback notification to the sibling app so waiting scans wake immediately."""
+    base = (peer_url or PEER_BASE_URL).rstrip("/")
+    payload = json.dumps({
+        "app": APP_NAME,
+        "pid": os.getpid(),
+        "event": event_name,
+        "timestamp": time.time(),
+    }).encode("utf-8")
+
+    def _send() -> None:
+        try:
+            req = urllib.request.Request(
+                f"{base}/api/peer/scan_notify",
+                data=payload,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=timeout):
+                pass
+        except Exception:
+            pass
+
+    threading.Thread(target=_send, name="sc_peer_notify", daemon=True).start()
+
+
+def _try_acquire_os_scan_mutex() -> Any:
+    """
+    Atomically acquires the shared cross-process disk scan mutex without blocking.
+    Uses a Windows Named Mutex (auto-released by the OS on crash) with a local Lock fallback.
+    Returns a handle/token if acquired, or None if another scan currently holds it.
+    """
+    if os.name == "nt" and _WIN_MUTEX_API_READY:
+        handle = ctypes.windll.kernel32.CreateMutexW(None, False, PEER_SCAN_MUTEX_NAME)
+        if not handle:
+            return None
+        rc = ctypes.windll.kernel32.WaitForSingleObject(handle, 0)
+        # WAIT_OBJECT_0 (0x0) or WAIT_ABANDONED (0x80) both grant ownership
+        if rc in (0x00000000, 0x00000080):
+            return handle
+        ctypes.windll.kernel32.CloseHandle(handle)
+        return None
+    return "fallback" if _LOCAL_SCAN_FALLBACK_LOCK.acquire(blocking=False) else None
+
+
+def _release_os_scan_mutex(handle: Any) -> None:
+    """Releases the shared cross-process disk scan mutex acquired by _try_acquire_os_scan_mutex."""
+    if not handle:
+        return
+    if os.name == "nt" and _WIN_MUTEX_API_READY and handle != "fallback":
+        try:
+            ctypes.windll.kernel32.ReleaseMutex(handle)
+        except Exception:
+            pass
+        try:
+            ctypes.windll.kernel32.CloseHandle(handle)
+        except Exception:
+            pass
+    elif handle == "fallback":
+        try:
+            _LOCAL_SCAN_FALLBACK_LOCK.release()
+        except RuntimeError:
+            pass
+
+
+def acquire_shared_disk_scan_lock(
+    job_id: Optional[str] = None,
+    on_wait=None,
+    check_cancel=None,
+    peer_url: Optional[str] = None,
+    poll_interval: float = 2.0,
+) -> Any:
+    """
+    Coordinates with Radarr Companion over loopback HTTP + Windows Named Mutex so the two
+    apps never execute heavy disk scans simultaneously. Waits cleanly if the peer is scanning.
+    """
+    waited = False
+    logged_wait = False
+    while True:
+        if check_cancel:
+            check_cancel()
+
+        peer = query_peer_scan_status(peer_url=peer_url)
+        if peer and peer.get("scan_active"):
+            waited = True
+            peer_name = str(peer.get("app") or PEER_APP_NAME)
+            peer_pct = int(peer.get("scan_progress") or 0)
+            peer_msg = str(peer.get("scan_status") or "Scanning drives...")
+            wait_text = f"Waiting for {peer_name} disk scan to finish ({peer_pct}% — {peer_msg})..."
+            with LOCAL_SCAN_LOCK:
+                LOCAL_SCAN_STATE["waiting_for_peer"] = True
+                LOCAL_SCAN_STATE["job_id"] = job_id
+                LOCAL_SCAN_STATE["status"] = wait_text
+            if not logged_wait:
+                LOGGER.info("Disk scan deferred: %s (PID %s) is actively scanning drives. Waiting for completion...", peer_name, peer.get("pid", "?"))
+                logged_wait = True
+            if on_wait:
+                on_wait(wait_text, peer)
+            PEER_WAKE_EVENT.wait(timeout=poll_interval)
+            PEER_WAKE_EVENT.clear()
+            continue
+
+        handle = _try_acquire_os_scan_mutex()
+        if handle is not None:
+            with LOCAL_SCAN_LOCK:
+                LOCAL_SCAN_STATE.update({
+                    "active": True,
+                    "waiting_for_peer": False,
+                    "job_id": job_id,
+                    "status": "Starting multi-drive scan...",
+                    "progress": 5,
+                    "started_at": time.time(),
+                })
+            if waited:
+                LOGGER.info("%s disk scan finished; acquired shared disk scan lock and starting Sonarr Companion scan.", PEER_APP_NAME)
+            notify_peer_scan_event("scan_started", peer_url=peer_url)
+            return handle
+
+        # Mutex momentarily held by sibling app or another local scan thread
+        waited = True
+        wait_text = f"Waiting for {PEER_APP_NAME} disk scan lock to release..."
+        with LOCAL_SCAN_LOCK:
+            LOCAL_SCAN_STATE["waiting_for_peer"] = True
+            LOCAL_SCAN_STATE["job_id"] = job_id
+            LOCAL_SCAN_STATE["status"] = wait_text
+        if not logged_wait:
+            LOGGER.info("Disk scan deferred: shared disk scan mutex is currently held. Waiting for completion...")
+            logged_wait = True
+        if on_wait:
+            on_wait(wait_text, peer)
+        PEER_WAKE_EVENT.wait(timeout=poll_interval)
+        PEER_WAKE_EVENT.clear()
+
+
+def release_shared_disk_scan_lock(handle: Any, peer_url: Optional[str] = None) -> None:
+    """Releases the shared disk scan lock and notifies the sibling companion app."""
+    with LOCAL_SCAN_LOCK:
+        LOCAL_SCAN_STATE.update({
+            "active": False,
+            "waiting_for_peer": False,
+            "job_id": None,
+            "status": "Idle",
+            "progress": 0,
+            "started_at": 0.0,
+        })
+    _release_os_scan_mutex(handle)
+    notify_peer_scan_event("scan_finished", peer_url=peer_url)
+
+
+def _job_can_retry(job_type: str, details: Dict[str, Any]) -> bool:
+    jt = str(job_type or "")
+    d = details if isinstance(details, dict) else {}
+    if jt == "scan":
+        return True
+    if jt == "duplicate_swap":
+        return bool(d.get("winner_path") and d.get("target_path"))
+    if jt == "intake_route":
+        return bool(d.get("files") and d.get("dest_series_dir"))
+    if jt == "prune_empty":
+        return bool(d.get("paths"))
+    if jt == "rescue_stale_season":
+        return bool(isinstance(d.get("item"), dict) and d["item"].get("path"))
+    if jt in {"series_move", "routing_move"}:
+        return bool(d.get("series_id") is not None and d.get("target_root"))
+    if jt == "bulk_delete_series":
+        return bool(d.get("series_ids"))
+    if jt == "hdd_defrag":
+        return True
+    return False
 
 
 def list_jobs() -> List[Dict[str, Any]]:
@@ -680,6 +955,10 @@ def list_jobs() -> List[Dict[str, Any]]:
                     d["details"] = json.loads(d.pop("details_json") or "{}")
                 except Exception:
                     d["details"] = {}
+                d["can_retry"] = (
+                    d.get("status") in {"failed", "cancelled"}
+                    and _job_can_retry(d.get("job_type", ""), d["details"])
+                )
                 out.append(d)
             return out
         finally:
@@ -690,11 +969,204 @@ def clear_completed_jobs() -> int:
     with DB_LOCK:
         conn = _get_conn()
         try:
-            cur = conn.execute("DELETE FROM job_history WHERE status IN ('completed', 'cancelled', 'deferred')")
+            cur = conn.execute("DELETE FROM job_history WHERE status IN ('completed', 'failed', 'cancelled', 'deferred')")
             conn.commit()
             return cur.rowcount
         finally:
             conn.close()
+
+
+def delete_job(job_id: str) -> Dict[str, Any]:
+    jid = str(job_id or "").strip()
+    if not jid:
+        raise ValueError("Job ID is required.")
+    with DB_LOCK:
+        conn = _get_conn()
+        try:
+            row = conn.execute("SELECT id, status FROM job_history WHERE id=?", (jid,)).fetchone()
+            if not row:
+                return {"id": jid, "deleted": False, "message": "Job not found."}
+            if row["status"] in {"queued", "running"}:
+                raise ValueError("Cannot remove an active or queued job. Cancel it first.")
+            cur = conn.execute("DELETE FROM job_history WHERE id=?", (jid,))
+            conn.commit()
+            return {"id": jid, "deleted": cur.rowcount > 0}
+        finally:
+            conn.close()
+
+
+def _normalise_hung_purge_threshold(value: Any, unit: Any) -> Tuple[int, str, float]:
+    try:
+        val = int(value)
+    except (TypeError, ValueError):
+        val = 24
+    val = max(1, min(val, 8760))
+    u = str(unit or "hours").strip().lower()
+    if u not in {"hours", "days"}:
+        u = "hours"
+    seconds = float(val * (86400 if u == "days" else 3600))
+    return val, u, seconds
+
+
+def purge_hung_jobs(
+    max_age_value: Any = None,
+    max_age_unit: Any = None,
+    recover_orphaned_on_startup: bool = False,
+) -> Dict[str, Any]:
+    """
+    Purges hung queued/running jobs older than the configured threshold (hours or days),
+    signalling cancellation and terminating any hung subprocesses first.
+    When recover_orphaned_on_startup=True, any younger queued/running rows left over
+    from a prior crashed session are marked failed so they can be retried or removed.
+    """
+    cfg = load_config(include_secrets=False)
+    val_raw = cfg.get("job_hung_purge_value", 24) if max_age_value is None else max_age_value
+    unit_raw = cfg.get("job_hung_purge_unit", "hours") if max_age_unit is None else max_age_unit
+    val, unit, threshold_s = _normalise_hung_purge_threshold(val_raw, unit_raw)
+    now_ts = time.time()
+    cutoff_ts = now_ts - threshold_s
+
+    with DB_LOCK:
+        conn = _get_conn()
+        try:
+            hung_rows = conn.execute(
+                "SELECT id, label, status, created_at FROM job_history "
+                "WHERE status IN ('queued', 'running') AND created_at <= ?",
+                (cutoff_ts,),
+            ).fetchall()
+            hung_ids = [r["id"] for r in hung_rows]
+        finally:
+            conn.close()
+
+    for jid in hung_ids:
+        with JOB_LOCK:
+            ev = _JOB_CANCEL_EVENTS.pop(jid, None)
+            fut = _JOB_FUTURES.pop(jid, None)
+            proc = _JOB_SUBPROCESSES.pop(jid, None)
+        if ev is not None:
+            ev.set()
+        if fut is not None:
+            try:
+                fut.cancel()
+            except Exception:
+                pass
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+
+    purged = 0
+    recovered = 0
+    with DB_LOCK:
+        conn = _get_conn()
+        try:
+            if hung_ids:
+                placeholders = ",".join("?" for _ in hung_ids)
+                cur = conn.execute(f"DELETE FROM job_history WHERE id IN ({placeholders})", hung_ids)
+                purged = cur.rowcount
+            if recover_orphaned_on_startup:
+                cur_rec = conn.execute(
+                    "UPDATE job_history SET status='failed', progress=100, "
+                    "message='Interrupted by previous shutdown/restart.', finished_at=? "
+                    "WHERE status IN ('queued', 'running')",
+                    (now_ts,),
+                )
+                recovered = cur_rec.rowcount
+            conn.commit()
+        finally:
+            conn.close()
+
+    if purged > 0:
+        LOGGER.warning("Purged %d hung job(s) older than %d %s.", purged, val, unit)
+    if recovered > 0:
+        LOGGER.warning("Recovered %d orphaned active/queued job(s) from previous session as failed.", recovered)
+    return {"purged": purged, "recovered": recovered, "value": val, "unit": unit}
+
+
+def retry_job(job_id: str) -> Dict[str, Any]:
+    jid = str(job_id or "").strip()
+    if not jid:
+        raise ValueError("Job ID is required.")
+    with DB_LOCK:
+        conn = _get_conn()
+        try:
+            row = conn.execute("SELECT * FROM job_history WHERE id=?", (jid,)).fetchone()
+            if not row:
+                raise ValueError("Job not found.")
+            job = dict(row)
+        finally:
+            conn.close()
+
+    if job["status"] not in {"failed", "cancelled"}:
+        raise ValueError(f"Only failed or cancelled jobs can be retried (current status: {job['status']}).")
+
+    try:
+        details = json.loads(job.get("details_json") or "{}")
+    except Exception:
+        details = {}
+    if not isinstance(details, dict):
+        details = {}
+
+    jt = str(job.get("job_type") or "")
+    raw_label = str(job.get("label") or jt)
+    label = raw_label if raw_label.startswith("[Retry] ") else f"[Retry] {raw_label}"
+
+    if not _job_can_retry(jt, details):
+        raise ValueError("This older failed job does not have saved retry parameters. Remove it and re-run the action from its tab.")
+
+    if jt == "scan":
+        new_jid = submit_job("scan", label, lambda j: _run_scan_job(j))
+    elif jt == "duplicate_swap":
+        payload = dict(details)
+        new_jid = submit_job("duplicate_swap", label, lambda j, p=payload: _run_duplicate_swap(j, p), payload)
+    elif jt == "intake_route":
+        payload = dict(details)
+        new_jid = submit_job("intake_route", label, lambda j, p=payload: _run_intake_route(j, p), payload)
+    elif jt == "prune_empty":
+        paths = list(details.get("paths") or [])
+        new_jid = submit_job("prune_empty", label, lambda j, ps=paths: _run_prune_empty(j, ps), {"paths": paths})
+    elif jt == "rescue_stale_season":
+        item = dict(details.get("item") or {})
+        prune_after = bool(details.get("prune_after", True))
+        new_jid = submit_job(
+            "rescue_stale_season",
+            label,
+            lambda j, it=item, pa=prune_after: _run_rescue_stale_season(j, it, pa),
+            {"stale_id": details.get("stale_id", ""), "prune_after": prune_after, "item": item},
+        )
+    elif jt in {"series_move", "routing_move"}:
+        sid = int(details["series_id"])
+        tr = norm_path(str(details["target_root"]))
+        new_jid = submit_job(jt, label, lambda j, s=sid, t=tr: _run_robocopy_series_move(j, s, t), {"series_id": sid, "target_root": tr})
+    elif jt == "bulk_delete_series":
+        sids = [int(x) for x in (details.get("series_ids") or [])]
+        add_ex = bool(details.get("add_exclusion", False))
+        new_jid = submit_job(
+            "bulk_delete_series",
+            label,
+            lambda j, s=sids, ae=add_ex: _run_bulk_delete_series(j, s, ae),
+            {"series_ids": sids, "add_exclusion": add_ex},
+        )
+    elif jt == "hdd_defrag":
+        if not is_admin():
+            raise ValueError("Administrator privileges are required to retry HDD defragmentation.")
+        drives = details.get("drives")
+        new_jid = submit_job("hdd_defrag", label, lambda j, dr=drives: _run_hdd_defrag(j, dr), {"drives": drives})
+    else:
+        raise ValueError(f"Unsupported job type for retry: {jt}")
+
+    # Remove the superseded failed/cancelled entry so the queue stays clean
+    with DB_LOCK:
+        conn = _get_conn()
+        try:
+            conn.execute("DELETE FROM job_history WHERE id=?", (jid,))
+            conn.commit()
+        finally:
+            conn.close()
+
+    LOGGER.info("Retried job %s (%s) as new job %s.", jid, raw_label, new_jid)
+    return {"retried": True, "old_job_id": jid, "new_job_id": new_jid}
 
 
 def active_jobs_count() -> int:
@@ -940,6 +1412,10 @@ def sync_sonarr_state(auto_merge_roots: bool = True) -> Dict[str, Any]:
     tags = sonarr_request("/api/v3/tag") or []
     quality_profiles = sonarr_request("/api/v3/qualityprofile") or []
     try:
+        custom_formats = sonarr_request("/api/v3/customformat") or []
+    except Exception:
+        custom_formats = []
+    try:
         custom_filters = sonarr_request("/api/v3/customfilter") or []
     except Exception:
         custom_filters = []
@@ -951,6 +1427,7 @@ def sync_sonarr_state(auto_merge_roots: bool = True) -> Dict[str, Any]:
     _SONARR_CACHE["naming"] = naming
     _SONARR_CACHE["tags"] = tags
     _SONARR_CACHE["quality_profiles"] = quality_profiles
+    _SONARR_CACHE["custom_formats"] = custom_formats
     _SONARR_CACHE["custom_filters"] = custom_filters
 
     if auto_merge_roots:
@@ -977,6 +1454,8 @@ def sync_sonarr_state(auto_merge_roots: bool = True) -> Dict[str, Any]:
         "root_folder_count": len(roots),
         "series_count": len(series_list),
         "tag_count": len(tags),
+        "quality_profile_count": len(quality_profiles),
+        "custom_format_count": len(custom_formats),
         "custom_filter_count": len(custom_filters),
         "naming": {
             "renameEpisodes": naming.get("renameEpisodes", True),
@@ -1028,16 +1507,20 @@ def format_sonarr_episode_name(
     elif ep_info.get("absolute") is not None:
         base = f"{title} - {int(ep_info['absolute']):03d}"
     else:
-        base = f"{title} - {ep_info.get('key', 'Episode')}"
+        # Unparsed fallback: never append internal 'F:...' key or double-append quality tags
+        base = re.sub(r"\s*-\s*F[a-z0-9 ]+", "", str(title)).strip() or "Episode"
 
     if episode_title:
         base += f" - {episode_title}"
-    if quality_label and naming.get("renameEpisodes", True):
+    if quality_label and naming.get("renameEpisodes", True) and f"[{quality_label}]" not in base:
         base += f" [{quality_label}]"
     if year and f"({year})" not in base and "{Series TitleYear}" in str(naming.get("standardEpisodeFormat", "")):
         base = base.replace(title, f"{title} ({year})", 1)
 
-    return sanitise_filename(base) + ext.lower()
+    clean_stem = sanitise_filename(base)
+    if len(clean_stem) > 160:
+        clean_stem = clean_stem[:160].rstrip(" .-")
+    return clean_stem + ext.lower()
 
 
 def format_season_folder(season_num: Optional[int]) -> str:
@@ -1059,7 +1542,7 @@ def format_season_folder(season_num: Optional[int]) -> str:
 # ---------------------------------------------------------------------------
 
 RE_SXXEXX = re.compile(
-    r"[Ss](\d{1,2})[Ee](\d{1,3})(?:(?:[-–]?[Ee](\d{1,3}))+)?",
+    r"[Ss](\d{1,2})[\s._\-]*[Ee](\d{1,3})(?:(?:[-–]?[\s._\-]*[Ee](\d{1,3}))+)?",
     re.IGNORECASE,
 )
 RE_SXXEXX_ALL_EPS = re.compile(r"[Ee](\d{1,3})")
@@ -1190,12 +1673,17 @@ def match_sonarr_series(file_path: str, ep_meta: Dict[str, Any]) -> Optional[Dic
     return candidates[0] if candidates else None
 
 
-def inspect_video_quality(file_path: str) -> Dict[str, Any]:
+def inspect_video_quality(
+    file_path: str,
+    use_mediainfo: bool = True,
+    size_bytes: Optional[int] = None,
+) -> Dict[str, Any]:
     p = pathlib.Path(file_path)
-    try:
-        size_bytes = p.stat().st_size
-    except OSError:
-        size_bytes = 0
+    if size_bytes is None:
+        try:
+            size_bytes = p.stat().st_size
+        except OSError:
+            size_bytes = 0
     stem = p.stem
 
     resolution = ""
@@ -1209,7 +1697,7 @@ def inspect_video_quality(file_path: str) -> Dict[str, Any]:
     release_group = ""
     used_mediainfo = False
 
-    if HAS_PYMEDIAINFO and size_bytes > 0:
+    if use_mediainfo and HAS_PYMEDIAINFO and size_bytes > 0:
         try:
             mi = MediaInfo.parse(str(p))
             used_mediainfo = True
@@ -1353,6 +1841,331 @@ def inspect_video_quality(file_path: str) -> Dict[str, Any]:
         "size_bytes": size_bytes,
         "quality_label": quality_label,
         "used_mediainfo": used_mediainfo,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Sonarr Quality Profile & Custom Format Evaluator
+# ---------------------------------------------------------------------------
+
+_SONARR_SOURCE_ID_MAP = {
+    1: "hdtv",
+    2: "hdtv",
+    3: "webdl",
+    4: "webrip",
+    5: "dvd",
+    6: "bluray",
+    7: "bluray",
+}
+
+_ARR_MODIFIER_ID_MAP = {
+    0: "none",
+    1: "regional",
+    2: "screener",
+    3: "raw",
+    4: "brdisk",
+    5: "remux",
+}
+
+_ARR_LANGUAGE_ID_MAP = {
+    -1: "any",
+    -2: "original",
+    1: "english",
+    2: "french",
+    3: "spanish",
+    4: "german",
+    5: "italian",
+    6: "danish",
+    7: "dutch",
+    8: "japanese",
+    9: "icelandic",
+    10: "chinese",
+    11: "russian",
+    12: "polish",
+    13: "vietnamese",
+    14: "swedish",
+    15: "norwegian",
+    16: "finnish",
+    17: "turkish",
+    18: "portuguese",
+    19: "flemish",
+    20: "greek",
+    21: "korean",
+    22: "hungarian",
+    23: "hebrew",
+    24: "lithuanian",
+    25: "czech",
+    26: "hindi",
+    27: "romanian",
+    28: "thai",
+    29: "bulgarian",
+    30: "ukrainian",
+}
+
+_RE_LANG_HINTS = {
+    "english": re.compile(r"\b(eng|english)\b", re.IGNORECASE),
+    "french": re.compile(r"\b(fre|fra|french|vff|vfq|truefrench)\b", re.IGNORECASE),
+    "spanish": re.compile(r"\b(spa|spanish|castellano|latino)\b", re.IGNORECASE),
+    "german": re.compile(r"\b(ger|deu|german|dl)\b", re.IGNORECASE),
+    "italian": re.compile(r"\b(ita|italian)\b", re.IGNORECASE),
+    "japanese": re.compile(r"\b(jpn|jap|japanese)\b", re.IGNORECASE),
+    "korean": re.compile(r"\b(kor|korean)\b", re.IGNORECASE),
+    "chinese": re.compile(r"\b(chi|zho|chinese|mandarin|cantonese)\b", re.IGNORECASE),
+    "russian": re.compile(r"\b(rus|russian)\b", re.IGNORECASE),
+    "dutch": re.compile(r"\b(dut|nld|dutch)\b", re.IGNORECASE),
+    "portuguese": re.compile(r"\b(por|portuguese|dublado)\b", re.IGNORECASE),
+    "multi": re.compile(r"\b(multi|dual[\s._-]?audio)\b", re.IGNORECASE),
+}
+
+
+def _normalise_arr_source(raw_source: str, raw_name: str = "", resolution: int = 0) -> str:
+    s = str(raw_source or "").strip().lower().replace("-", "").replace("_", "").replace(" ", "")
+    n = str(raw_name or "").strip().lower()
+    if "remux" in s or "remux" in n:
+        return "remux"
+    if s in {"bluray", "blurayraw", "bdrip", "brrip"} or "bluray" in n or "blu-ray" in n:
+        return "bluray"
+    if s in {"web", "webdl"} or "webdl" in n or "web-dl" in n:
+        return "webdl"
+    if s in {"webrip"} or "webrip" in n:
+        return "webrip"
+    if s in {"dvd", "dvdr", "dvdrip"} or "dvd" in n:
+        return "dvd"
+    if s in {"sdtv"} or "sdtv" in n:
+        return "sdtv"
+    if s in {"television", "televisionraw", "tv", "hdtv", "pdtv", "dsr"} or "hdtv" in n:
+        return "sdtv" if (resolution and resolution <= 480 and "hdtv" not in n) else "hdtv"
+    return "unknown"
+
+
+def _extract_arr_candidate_attrs(file_path: str, quality_info: Dict[str, Any], size_bytes: int) -> Dict[str, Any]:
+    stem = pathlib.Path(file_path).stem
+    raw_res = str(quality_info.get("resolution") or "").lower()
+    m_res = re.search(r"(\d{3,4})", raw_res)
+    res_int = int(m_res.group(1)) if m_res else 0
+    if not res_int:
+        rm = RE_RES.search(stem)
+        if rm:
+            rv = rm.group(1).lower()
+            res_int = 2160 if rv in {"4k", "uhd", "2160p"} else int(re.sub(r"\D", "", rv) or 0)
+
+    raw_src = str(quality_info.get("source") or "")
+    src_norm = _normalise_arr_source(raw_src, stem, resolution=res_int)
+    modifier = "remux" if (src_norm == "remux" or re.search(r"\bremux\b", stem, re.IGNORECASE)) else "none"
+    if modifier == "none":
+        if re.search(r"\b(bdmv|br-?disk|iso)\b", stem, re.IGNORECASE):
+            modifier = "brdisk"
+        elif re.search(r"\braw-?hd\b", stem, re.IGNORECASE):
+            modifier = "raw"
+
+    release_group = str(quality_info.get("release_group") or "").strip()
+    langs: Set[str] = set()
+    for lname, lre in _RE_LANG_HINTS.items():
+        if lre.search(stem):
+            langs.add(lname)
+    if not langs:
+        langs.add("english")
+
+    return {
+        "release_title": stem,
+        "release_group": release_group,
+        "resolution": res_int,
+        "source": src_norm,
+        "base_source": "bluray" if src_norm == "remux" else src_norm,
+        "modifier": modifier,
+        "languages": langs,
+        "size_bytes": int(size_bytes or 0),
+        "size_gb": float(size_bytes or 0) / (1024 ** 3),
+    }
+
+
+def _spec_fields_dict(spec: Dict[str, Any]) -> Dict[str, Any]:
+    fields = spec.get("fields")
+    if isinstance(fields, dict):
+        return {str(k).lower(): v for k, v in fields.items()}
+    out: Dict[str, Any] = {}
+    if isinstance(fields, list):
+        for f in fields:
+            if isinstance(f, dict) and f.get("name"):
+                out[str(f["name"]).lower()] = f.get("value")
+    return out
+
+
+def _eval_arr_spec(spec: Dict[str, Any], cand: Dict[str, Any]) -> bool:
+    impl = str(spec.get("implementation") or spec.get("implementationName") or "").strip()
+    impl_low = impl.lower()
+    fields = _spec_fields_dict(spec)
+    val = fields.get("value")
+
+    raw_match = False
+    if "releasetitle" in impl_low:
+        pat = str(val or "")
+        if pat:
+            try:
+                raw_match = bool(re.search(pat, cand["release_title"], re.IGNORECASE))
+            except re.error:
+                raw_match = pat.lower() in cand["release_title"].lower()
+    elif "releasegroup" in impl_low:
+        pat = str(val or "")
+        if pat and cand.get("release_group"):
+            try:
+                raw_match = bool(re.search(pat, cand["release_group"], re.IGNORECASE))
+            except re.error:
+                raw_match = pat.lower() in cand["release_group"].lower()
+    elif "source" in impl_low:
+        if isinstance(val, int) or (isinstance(val, str) and val.isdigit()):
+            target_src = _SONARR_SOURCE_ID_MAP.get(int(val), "unknown")
+        else:
+            target_src = _normalise_arr_source(str(val or ""))
+        raw_match = target_src != "unknown" and (
+            cand["base_source"] == target_src
+            or cand["source"] == target_src
+            or (target_src == "hdtv" and cand["source"] == "sdtv")
+        )
+    elif "resolution" in impl_low:
+        try:
+            target_res = int(re.sub(r"\D", "", str(val or "")) or 0)
+        except ValueError:
+            target_res = 0
+        raw_match = target_res > 0 and cand["resolution"] == target_res
+    elif "qualitymodifier" in impl_low:
+        if isinstance(val, int) or (isinstance(val, str) and val.isdigit()):
+            target_mod = _ARR_MODIFIER_ID_MAP.get(int(val), "none")
+        else:
+            target_mod = str(val or "none").strip().lower().replace("-", "").replace("_", "")
+        raw_match = cand["modifier"] == target_mod
+    elif "language" in impl_low:
+        if isinstance(val, int) or (isinstance(val, str) and re.match(r"^-?\d+$", val.strip())):
+            target_lang = _ARR_LANGUAGE_ID_MAP.get(int(val), "")
+        else:
+            target_lang = str(val or "").strip().lower()
+        if target_lang in {"any", "original"}:
+            raw_match = True
+        elif target_lang:
+            raw_match = target_lang in cand["languages"]
+    elif "size" in impl_low:
+        try:
+            min_gb = float(fields.get("min") or 0.0)
+            max_gb = float(fields.get("max") or 0.0)
+            sz_gb = float(cand["size_gb"])
+            raw_match = (sz_gb >= min_gb) and (max_gb <= 0.0 or sz_gb <= max_gb)
+        except (TypeError, ValueError):
+            raw_match = False
+
+    return (not raw_match) if bool(spec.get("negate")) else raw_match
+
+
+def evaluate_sonarr_profile_and_cfs(
+    file_path: str,
+    quality_info: Dict[str, Any],
+    size_bytes: int,
+    profile: Optional[Dict[str, Any]],
+    custom_formats: Optional[List[Dict[str, Any]]] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Evaluates a duplicate candidate against a Sonarr Quality Profile's ordered items
+    and its scored Custom Formats. Returns None if no profile is provided.
+    """
+    if not profile or not isinstance(profile, dict):
+        return None
+
+    cand = _extract_arr_candidate_attrs(file_path, quality_info, size_bytes)
+    items = profile.get("items") or []
+
+    matched_allowed = False
+    matched_rank = -1
+    matched_q_name = "Unmatched"
+    exact_hit = False
+
+    # Higher index in qualityprofile.items = higher quality priority in Sonarr/Radarr
+    for idx, entry in enumerate(items):
+        if not isinstance(entry, dict):
+            continue
+        is_allowed = bool(entry.get("allowed", False))
+        leaves: List[Dict[str, Any]] = []
+        if isinstance(entry.get("quality"), dict):
+            leaves.append(entry["quality"])
+        for sub in (entry.get("items") or []):
+            if isinstance(sub, dict) and isinstance(sub.get("quality"), dict):
+                leaves.append(sub["quality"])
+
+        for q in leaves:
+            q_name = str(q.get("name") or "")
+            q_res = int(q.get("resolution") or 0)
+            q_src = _normalise_arr_source(str(q.get("source") or ""), q_name, resolution=q_res)
+            if cand["resolution"] > 0 and q_res == cand["resolution"]:
+                if cand["source"] != "unknown" and q_src == cand["source"]:
+                    matched_allowed = is_allowed
+                    matched_rank = idx
+                    matched_q_name = q_name or f"{q_src.upper()}-{q_res}p"
+                    exact_hit = True
+                    break
+                if not exact_hit and (cand["source"] == "unknown" or (cand["source"] == "hdtv" and q_src == "sdtv")):
+                    if matched_rank < 0 or (is_allowed and not matched_allowed):
+                        matched_allowed = is_allowed
+                        matched_rank = idx
+                        matched_q_name = q_name or f"{q_res}p"
+        if exact_hit:
+            break
+
+    # Evaluate Custom Formats with non-zero score in profile.formatItems
+    cf_by_id: Dict[int, Dict[str, Any]] = {}
+    cf_by_name: Dict[str, Dict[str, Any]] = {}
+    for cf in (custom_formats or []):
+        if not isinstance(cf, dict):
+            continue
+        if cf.get("id") is not None:
+            cf_by_id[int(cf["id"])] = cf
+        if cf.get("name"):
+            cf_by_name[str(cf["name"]).strip().lower()] = cf
+
+    total_cf_score = 0
+    matched_formats: List[Dict[str, Any]] = []
+    for fi in (profile.get("formatItems") or []):
+        if not isinstance(fi, dict):
+            continue
+        score = int(fi.get("score") or 0)
+        if score == 0:
+            continue
+        cf_obj = None
+        if fi.get("format") is not None:
+            try:
+                cf_obj = cf_by_id.get(int(fi["format"]))
+            except (TypeError, ValueError):
+                cf_obj = None
+        if cf_obj is None and fi.get("name"):
+            cf_obj = cf_by_name.get(str(fi["name"]).strip().lower())
+        if not cf_obj:
+            continue
+
+        specs = [s for s in (cf_obj.get("specifications") or []) if isinstance(s, dict)]
+        if not specs:
+            continue
+        req_specs = [s for s in specs if s.get("required")]
+        opt_specs = [s for s in specs if not s.get("required")]
+        req_ok = all(_eval_arr_spec(s, cand) for s in req_specs)
+        opt_ok = True if not opt_specs else any(_eval_arr_spec(s, cand) for s in opt_specs)
+        if req_ok and opt_ok:
+            total_cf_score += score
+            matched_formats.append({
+                "id": cf_obj.get("id"),
+                "name": str(cf_obj.get("name") or fi.get("name") or f"CF #{fi.get('format')}"),
+                "score": score,
+            })
+
+    min_fmt_score = int(profile.get("minFormatScore") or 0)
+    meets_min = total_cf_score >= min_fmt_score
+
+    return {
+        "profile_id": profile.get("id"),
+        "profile_name": str(profile.get("name") or ""),
+        "matched_quality": matched_q_name,
+        "allowed": matched_allowed,
+        "rank_index": matched_rank,
+        "total_cf_score": total_cf_score,
+        "min_format_score": min_fmt_score,
+        "meets_min_format_score": meets_min,
+        "matched_formats": matched_formats,
     }
 
 
@@ -1792,6 +2605,12 @@ def _retry_worker_loop() -> None:
                         pass
         except Exception:
             pass
+        try:
+            cfg = load_config(include_secrets=False)
+            if cfg.get("job_hung_auto_purge", True):
+                purge_hung_jobs()
+        except Exception:
+            pass
 
 
 # ---------------------------------------------------------------------------
@@ -1978,6 +2797,65 @@ def _prune_empty_ancestors(start_dir: str, stop_roots: Set[str]) -> List[str]:
     return removed
 
 
+def _auto_purge_empty_intake_subfolders(intake_folders: List[str], active_torrents: Set[str]) -> List[str]:
+    """Automatically quarantine leftovers and purge intake subfolders containing zero non-sample video files."""
+    purged: List[str] = []
+    seen_roots: Set[str] = set()
+    for inf in intake_folders:
+        inf_key = norm_key(inf)
+        if inf_key in seen_roots or not os.path.isdir(inf):
+            continue
+        seen_roots.add(inf_key)
+        try:
+            children = [
+                e for e in os.scandir(inf)
+                if e.is_dir(follow_symlinks=False) and e.name.lower() != "_sonarrcompanion_quarantine"
+            ]
+        except OSError:
+            continue
+        for child in children:
+            cpath = norm_path(child.path)
+            if not os.path.isdir(cpath) or is_path_seeding(cpath, active_torrents):
+                continue
+            has_video = False
+            blocked = False
+            leftover_files: List[str] = []
+            for root, _, fns in os.walk(cpath):
+                for fn in fns:
+                    fp = norm_path(os.path.join(root, fn))
+                    if is_active_transfer(fp) or is_path_seeding(fp, active_torrents):
+                        blocked = True
+                        break
+                    ext = os.path.splitext(fn)[1].lower()
+                    if ext in VIDEO_EXTENSIONS and not is_sample_video_file(fp):
+                        has_video = True
+                        break
+                    leftover_files.append(fp)
+                if has_video or blocked:
+                    break
+            if has_video or blocked:
+                continue
+            # Only probe file locks once confirmed zero videos exist
+            if any(is_file_locked(fp) for fp in leftover_files):
+                continue
+            for fp in leftover_files:
+                try:
+                    quarantine_path(fp, reason=f"Leftover file in auto-purged empty intake folder: {child.name}")
+                except Exception:
+                    pass
+            if not os.path.exists(cpath):
+                continue
+            try:
+                shutil.rmtree(cpath)
+                purged.append(cpath)
+                LOGGER.info("Auto-purged empty/no-video intake folder: %s", cpath)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                LOGGER.warning("Could not remove empty intake folder %s: %s", cpath, exc)
+    return purged
+
+
 def _expected_sonarr_season_folders(series_obj: Dict[str, Any]) -> Tuple[Set[str], List[str]]:
     """Return (lowercase_set, display_list) of season folder names expected by Sonarr for this series."""
     seasons = series_obj.get("seasons") or []
@@ -1999,7 +2877,7 @@ def _expected_sonarr_season_folders(series_obj: Dict[str, Any]) -> Tuple[Set[str
     return expected_lower, expected_display
 
 
-def run_full_scan() -> Dict[str, Any]:
+def run_full_scan(job_id: Optional[str] = None) -> Dict[str, Any]:
     cfg = load_config(include_secrets=True)
     ignored_keys = {norm_key(p) for p in (cfg.get("ignored_folders") or [])}
     lib_folders = [norm_path(p) for p in (cfg.get("library_folders") or []) if norm_key(p) not in ignored_keys]
@@ -2012,12 +2890,50 @@ def run_full_scan() -> Dict[str, Any]:
     except Exception:
         active_torrents = set()
 
-    series_by_path = {
-        norm_key(str(s.get("path") or "")): s
-        for s in (_SONARR_CACHE.get("series") or [])
-        if s.get("path")
-    }
-    series_paths_set = set(series_by_path.keys())
+    # Pre-build O(1) Sonarr series lookup maps
+    series_list = _SONARR_CACHE.get("series") or []
+    series_by_id: Dict[int, Dict[str, Any]] = {}
+    series_by_path: Dict[str, Dict[str, Any]] = {}
+    series_by_norm_title: Dict[str, List[Dict[str, Any]]] = {}
+    for s in series_list:
+        if s.get("id") is not None:
+            series_by_id[int(s["id"])] = s
+        sp = norm_key(str(s.get("path") or ""))
+        if sp:
+            series_by_path[sp] = s
+        sn = normalise_title(str(s.get("title") or ""))
+        if sn:
+            series_by_norm_title.setdefault(sn, []).append(s)
+        for alt in (s.get("alternateTitles") or []):
+            an = normalise_title(str(alt.get("title") or ""))
+            if an:
+                series_by_norm_title.setdefault(an, []).append(s)
+
+    def _fast_match_series(file_path: str, ep_meta: Dict[str, Any], series_dir_key: str = "") -> Optional[Dict[str, Any]]:
+        if series_dir_key and series_dir_key in series_by_path:
+            return series_by_path[series_dir_key]
+        # Walk up 2 ancestor directories for O(1) path hit
+        parent = os.path.dirname(file_path)
+        for _ in range(3):
+            pk = norm_key(parent)
+            if pk in series_by_path:
+                return series_by_path[pk]
+            nxt = os.path.dirname(parent)
+            if nxt == parent:
+                break
+            parent = nxt
+        target_norm = ep_meta.get("series_title_norm") or ""
+        cands = series_by_norm_title.get(target_norm)
+        if not cands:
+            return None
+        if len(cands) == 1:
+            return cands[0]
+        if ep_meta.get("year"):
+            for c in cands:
+                if c.get("year") == ep_meta["year"]:
+                    return c
+        return cands[0]
+
     episode_groups: Dict[str, List[Dict[str, Any]]] = {}
     stranded_items: List[Dict[str, Any]] = []
     empty_folders: List[Dict[str, Any]] = []
@@ -2028,56 +2944,65 @@ def run_full_scan() -> Dict[str, Any]:
         nonlocal video_count
         if not os.path.isdir(root_dir):
             return
-        for dirpath, dirnames, filenames in os.walk(root_dir):
-            # Skip quarantine directory
-            dirnames[:] = [d for d in dirnames if d.lower() != "_sonarrcompanion_quarantine"]
-            for fn in filenames:
-                ext = os.path.splitext(fn)[1].lower()
-                if ext not in VIDEO_EXTENSIONS:
-                    continue
-                full_path = norm_path(os.path.join(dirpath, fn))
-                if is_active_transfer(full_path):
-                    continue
-                try:
-                    sz = os.path.getsize(full_path)
-                except OSError:
-                    continue
-                if is_sample_video_file(full_path, sz):
-                    continue
-                video_count += 1
-                ep_meta = parse_episode_metadata(full_path)
-                matched_series = match_sonarr_series(full_path, ep_meta)
-                qual = inspect_video_quality(full_path)
-                seeding = is_path_seeding(full_path, active_torrents)
-                locked = is_file_locked(full_path)
+        # Fast os.scandir traversal (caches stat sizes on Windows; zero MediaInfo/lock I/O here)
+        stack = [root_dir]
+        while stack:
+            if job_id:
+                check_job_cancelled(job_id)
+            cur_dir = stack.pop()
+            try:
+                with os.scandir(cur_dir) as it:
+                    for entry in it:
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                if entry.name.lower() != "_sonarrcompanion_quarantine":
+                                    stack.append(entry.path)
+                                continue
+                            ext = os.path.splitext(entry.name)[1].lower()
+                            if ext not in VIDEO_EXTENSIONS:
+                                continue
+                            full_path = norm_path(entry.path)
+                            if is_active_transfer(full_path):
+                                continue
+                            sz = entry.stat(follow_symlinks=False).st_size
+                            if is_sample_video_file(full_path, sz):
+                                continue
+                            video_count += 1
+                            ep_meta = parse_episode_metadata(full_path)
+                            matched_series = _fast_match_series(full_path, ep_meta)
+                            if matched_series:
+                                group_key = f"tvdb:{matched_series.get('tvdbId') or matched_series.get('id')}|{ep_meta['key']}"
+                                display_series = matched_series.get("title") or ep_meta["series_title"]
+                                series_id = matched_series.get("id")
+                                series_path = norm_path(str(matched_series.get("path") or ""))
+                            else:
+                                group_key = f"local:{ep_meta['series_title_norm']}|{ep_meta['key']}"
+                                display_series = ep_meta["series_title"]
+                                series_id = None
+                                series_path = ""
+                            episode_groups.setdefault(group_key, []).append(
+                                {
+                                    "path": full_path,
+                                    "filename": entry.name,
+                                    "root": root_dir,
+                                    "role": role,
+                                    "size_bytes": sz,
+                                    "ep_meta": ep_meta,
+                                    "quality": None,
+                                    "series_id": series_id,
+                                    "series_title": display_series,
+                                    "series_path": series_path,
+                                    "seeding": False,
+                                    "locked": False,
+                                }
+                            )
+                        except OSError:
+                            continue
+            except OSError:
+                continue
 
-                if matched_series:
-                    group_key = f"tvdb:{matched_series.get('tvdbId') or matched_series.get('id')}|{ep_meta['key']}"
-                    display_series = matched_series.get("title") or ep_meta["series_title"]
-                    series_id = matched_series.get("id")
-                    series_path = norm_path(str(matched_series.get("path") or ""))
-                else:
-                    group_key = f"local:{ep_meta['series_title_norm']}|{ep_meta['key']}"
-                    display_series = ep_meta["series_title"]
-                    series_id = None
-                    series_path = ""
-
-                entry = {
-                    "path": full_path,
-                    "filename": fn,
-                    "root": root_dir,
-                    "role": role,
-                    "size_bytes": sz,
-                    "ep_meta": ep_meta,
-                    "quality": qual,
-                    "series_id": series_id,
-                    "series_title": display_series,
-                    "series_path": series_path,
-                    "seeding": seeding,
-                    "locked": locked,
-                }
-                episode_groups.setdefault(group_key, []).append(entry)
-
+    if job_id:
+        update_job(job_id, progress=15, message="Scanning library & intake directories...")
     for lf in lib_folders:
         _scan_root(lf, "library")
     for inf in intake_folders:
@@ -2085,18 +3010,61 @@ def run_full_scan() -> Dict[str, Any]:
     if staging_folder and norm_key(staging_folder) not in {norm_key(p) for p in lib_folders + intake_folders}:
         _scan_root(staging_folder, "staging")
 
-    # 1. Build Duplicate Groups
+    # 1. Build Duplicate Groups (lazy MediaInfo + lock/seeding check ONLY on actual duplicates!)
+    if job_id:
+        check_job_cancelled(job_id)
+        update_job(job_id, progress=45, message=f"Analysing duplicates across {video_count} video(s)...")
+    use_qp_scoring = bool(cfg.get("use_sonarr_quality_profiles", True))
+    qp_by_id: Dict[int, Dict[str, Any]] = {
+        int(p["id"]): p for p in (_SONARR_CACHE.get("quality_profiles") or []) if isinstance(p, dict) and p.get("id") is not None
+    }
+    cached_cfs: List[Dict[str, Any]] = list(_SONARR_CACHE.get("custom_formats") or [])
+
     duplicates: List[Dict[str, Any]] = []
     duplicate_paths: Set[str] = set()
     for gkey, items in episode_groups.items():
         if len(items) < 2:
             continue
-        # Rank highest quality score first, prefer library over intake on exact tie
-        ranked = sorted(
-            items,
-            key=lambda x: (x["quality"]["score"], 1 if x["role"] == "library" else 0, x["size_bytes"]),
-            reverse=True,
-        )
+        if job_id:
+            check_job_cancelled(job_id)
+
+        group_series_id = next((it["series_id"] for it in items if it.get("series_id") is not None), None)
+        group_series_obj = series_by_id.get(int(group_series_id)) if group_series_id is not None else None
+        assigned_qp = None
+        if use_qp_scoring and group_series_obj and group_series_obj.get("qualityProfileId") is not None:
+            assigned_qp = qp_by_id.get(int(group_series_obj["qualityProfileId"]))
+
+        for it in items:
+            it["quality"] = inspect_video_quality(it["path"], use_mediainfo=True, size_bytes=it["size_bytes"])
+            it["seeding"] = is_path_seeding(it["path"], active_torrents)
+            it["locked"] = is_file_locked(it["path"])
+            it["profile_eval"] = (
+                evaluate_sonarr_profile_and_cfs(it["path"], it["quality"], it["size_bytes"], assigned_qp, cached_cfs)
+                if assigned_qp is not None
+                else None
+            )
+
+        if assigned_qp is not None:
+            ranked = sorted(
+                items,
+                key=lambda x: (
+                    1 if (x["profile_eval"] and x["profile_eval"]["allowed"]) else 0,
+                    int(x["profile_eval"]["rank_index"]) if x["profile_eval"] else -1,
+                    1 if (x["profile_eval"] and x["profile_eval"]["meets_min_format_score"]) else 0,
+                    int(x["profile_eval"]["total_cf_score"]) if x["profile_eval"] else 0,
+                    1 if x["role"] == "library" else 0,
+                    int(x["quality"]["score"]),
+                    int(x["size_bytes"]),
+                ),
+                reverse=True,
+            )
+        else:
+            # Graceful fallback to built-in quality scorer
+            ranked = sorted(
+                items,
+                key=lambda x: (x["quality"]["score"], 1 if x["role"] == "library" else 0, x["size_bytes"]),
+                reverse=True,
+            )
         winner = ranked[0]
         losers = ranked[1:]
         for it in ranked:
@@ -2104,7 +3072,7 @@ def run_full_scan() -> Dict[str, Any]:
 
         # Compute target destination path
         target_series_path = winner["series_path"]
-        series_obj = next((s for s in (_SONARR_CACHE.get("series") or []) if s.get("id") == winner["series_id"]), None)
+        series_obj = series_by_id.get(int(winner["series_id"])) if winner["series_id"] is not None else None
         ext = os.path.splitext(winner["path"])[1].lower()
         target_name = format_sonarr_episode_name(series_obj, winner["ep_meta"], winner["quality"]["quality_label"], ext)
         if target_series_path and norm_key(os.path.dirname(target_series_path)) not in ignored_keys:
@@ -2120,6 +3088,8 @@ def run_full_scan() -> Dict[str, Any]:
                 "series_id": winner["series_id"],
                 "series_title": winner["series_title"],
                 "episode_key": winner["ep_meta"]["key"],
+                "quality_profile_name": assigned_qp.get("name", "") if assigned_qp else "",
+                "scoring_mode": "sonarr_profile" if assigned_qp else "builtin",
                 "winner": winner,
                 "losers": losers,
                 "target_path": target_path,
@@ -2130,6 +3100,9 @@ def run_full_scan() -> Dict[str, Any]:
     duplicates.sort(key=lambda d: (d["series_title"].lower(), d["episode_key"]))
 
     # 2. Build Stranded Intake Items (single episodes & season packs)
+    if job_id:
+        check_job_cancelled(job_id)
+        update_job(job_id, progress=65, message="Triaging stranded intake items...")
     intake_buckets: Dict[str, List[Dict[str, Any]]] = {}
     for items in episode_groups.values():
         for it in items:
@@ -2141,6 +3114,10 @@ def run_full_scan() -> Dict[str, Any]:
                 continue
             if it["size_bytes"] < min_ep_bytes:
                 continue
+            if it["quality"] is None:
+                it["quality"] = inspect_video_quality(it["path"], use_mediainfo=False, size_bytes=it["size_bytes"])
+            it["seeding"] = is_path_seeding(it["path"], active_torrents)
+            it["locked"] = is_file_locked(it["path"])
             parent_dir = norm_path(os.path.dirname(it["path"]))
             # Group files inside the same subfolder of intake as a Season Pack if > 1 video
             is_top_level = norm_key(parent_dir) == norm_key(it["root"])
@@ -2294,7 +3271,7 @@ def run_full_scan() -> Dict[str, Any]:
                                 if ep_meta["key"] in real_season_ep_keys:
                                     dup_ep_count += 1
                                 else:
-                                    qual = inspect_video_quality(sfp)
+                                    qual = inspect_video_quality(sfp, use_mediainfo=False)
                                     t_season = format_season_folder(ep_meta.get("season"))
                                     t_name = format_sonarr_episode_name(series_obj, ep_meta, qual["quality_label"], ext)
                                     t_path = norm_path(os.path.join(cpath, t_season, t_name))
@@ -2350,6 +3327,11 @@ def run_full_scan() -> Dict[str, Any]:
     empty_folders.sort(key=lambda e: (e["sonarr_tracked"], not e.get("stale_season", False), e["name"].lower()))
     stale_season_folders.sort(key=lambda s: s["name"].lower())
 
+    # 4. Auto-purge Download / Intake subfolders containing zero non-sample video media files
+    purged_intake: List[str] = []
+    if cfg.get("auto_purge_empty_intake", True):
+        purged_intake = _auto_purge_empty_intake_subfolders(intake_folders, active_torrents)
+
     with SCAN_STATE_LOCK:
         _SCAN_RESULTS["last_scan_at"] = utc_now_iso()
         _SCAN_RESULTS["duplicates"] = duplicates
@@ -2362,6 +3344,7 @@ def run_full_scan() -> Dict[str, Any]:
             "stranded_items": len(stranded_items),
             "empty_folders": len(empty_folders),
             "stale_season_folders": len(stale_season_folders),
+            "intake_purged": len(purged_intake),
         }
     return dict(_SCAN_RESULTS)
 
@@ -3207,6 +4190,8 @@ class SonarrCompanionHandler(http.server.BaseHTTPRequestHandler):
 
         try:
             if path in {"/", "/index.html", "/dashboard.html"}:
+                if not str(self.headers.get("User-Agent") or "").startswith("Python-urllib"):
+                    _CLIENT_CONNECTED_EVENT.set()
                 if not DASHBOARD_PATH.is_file():
                     self._send_html(b"<h1>dashboard.html not found</h1>", status=404)
                     return
@@ -3214,10 +4199,14 @@ class SonarrCompanionHandler(http.server.BaseHTTPRequestHandler):
                 return
 
             if path == "/api/health":
+                if not str(self.headers.get("User-Agent") or "").startswith("Python-urllib"):
+                    _CLIENT_CONNECTED_EVENT.set()
+                scan_snap = get_local_scan_status_payload()
                 self._send_json(
                     {
                         "app": APP_NAME,
                         "version": APP_VERSION,
+                        "server_instance_id": SERVER_INSTANCE_ID,
                         "port": BIND_PORT,
                         "is_admin": is_admin(),
                         "has_pymediainfo": HAS_PYMEDIAINFO,
@@ -3225,8 +4214,14 @@ class SonarrCompanionHandler(http.server.BaseHTTPRequestHandler):
                         "active_jobs": active_jobs_count(),
                         "sonarr_synced_at": _SONARR_CACHE["synced_at"],
                         "sonarr_series_count": len(_SONARR_CACHE["series"]),
+                        "scan_active": scan_snap["scan_active"],
+                        "waiting_for_peer": scan_snap["waiting_for_peer"],
                     }
                 )
+                return
+
+            if path == "/api/peer/scan_status":
+                self._send_json(get_local_scan_status_payload())
                 return
 
             if path == "/api/config":
@@ -3243,13 +4238,19 @@ class SonarrCompanionHandler(http.server.BaseHTTPRequestHandler):
                 return
 
             if path == "/api/jobs":
+                if not str(self.headers.get("User-Agent") or "").startswith("Python-urllib"):
+                    _CLIENT_CONNECTED_EVENT.set()
                 cfg = load_config(include_secrets=False)
                 self._send_json(
                     {
+                        "server_instance_id": SERVER_INSTANCE_ID,
                         "jobs": list_jobs(),
                         "active_count": active_jobs_count(),
                         "sort_order": cfg.get("job_sort_order", "newest"),
                         "auto_clear": bool(cfg.get("job_auto_clear", False)),
+                        "hung_purge_value": int(cfg.get("job_hung_purge_value", 24) or 24),
+                        "hung_purge_unit": str(cfg.get("job_hung_purge_unit", "hours") or "hours"),
+                        "hung_auto_purge": bool(cfg.get("job_hung_auto_purge", True)),
                         "retry_queue": list_retry_queue(),
                     }
                 )
@@ -3410,7 +4411,12 @@ class SonarrCompanionHandler(http.server.BaseHTTPRequestHandler):
                 if not selected:
                     self._send_json({"error": "No eligible empty folders selected."}, status=400)
                     return
-                jid = submit_job("prune_empty", f"Prune {len(selected)} Empty Folder(s)", lambda j: _run_prune_empty(j, selected))
+                jid = submit_job(
+                    "prune_empty",
+                    f"Prune {len(selected)} Empty Folder(s)",
+                    lambda j: _run_prune_empty(j, selected),
+                    {"paths": list(selected)},
+                )
                 self._send_json({"job_id": jid, "count": len(selected)})
                 return
 
@@ -3427,7 +4433,7 @@ class SonarrCompanionHandler(http.server.BaseHTTPRequestHandler):
                     "rescue_stale_season",
                     f"Rescue & Rename: {item['name']}",
                     lambda j, it=dict(item), pa=prune_after: _run_rescue_stale_season(j, it, pa),
-                    {"stale_id": stale_id, "prune_after": prune_after},
+                    {"stale_id": stale_id, "prune_after": prune_after, "item": dict(item)},
                 )
                 self._send_json({"job_id": jid})
                 return
@@ -3571,7 +4577,12 @@ class SonarrCompanionHandler(http.server.BaseHTTPRequestHandler):
                 for sid in series_ids:
                     sobj = next((s for s in (_SONARR_CACHE.get("series") or []) if s.get("id") == sid), None)
                     title = sobj["title"] if sobj else f"Series #{sid}"
-                    jid = submit_job("series_move", f"Move Series: {title}", lambda j, s=sid, tr=target_root: _run_robocopy_series_move(j, s, tr))
+                    jid = submit_job(
+                        "series_move",
+                        f"Move Series: {title}",
+                        lambda j, s=sid, tr=target_root: _run_robocopy_series_move(j, s, tr),
+                        {"series_id": sid, "target_root": target_root},
+                    )
                     job_ids.append(jid)
                 self._send_json({"job_ids": job_ids, "count": len(job_ids)})
                 return
@@ -3604,6 +4615,7 @@ class SonarrCompanionHandler(http.server.BaseHTTPRequestHandler):
                     "bulk_delete_series",
                     f"Quarantine & Delete {len(series_ids)} Series",
                     lambda j: _run_bulk_delete_series(j, series_ids, add_exclusion),
+                    {"series_ids": list(series_ids), "add_exclusion": add_exclusion},
                 )
                 self._send_json({"job_id": jid})
                 return
@@ -3682,7 +4694,12 @@ class SonarrCompanionHandler(http.server.BaseHTTPRequestHandler):
                     sid = int(p["series_id"])
                     tr = norm_path(p["target_root"])
                     title = p.get("title") or f"Series #{sid}"
-                    jid = submit_job("routing_move", f"Route Series: {title}", lambda j, s=sid, t=tr: _run_robocopy_series_move(j, s, t))
+                    jid = submit_job(
+                        "routing_move",
+                        f"Route Series: {title}",
+                        lambda j, s=sid, t=tr: _run_robocopy_series_move(j, s, t),
+                        {"series_id": sid, "target_root": tr},
+                    )
                     job_ids.append(jid)
                 self._send_json({"job_ids": job_ids, "count": len(job_ids)})
                 return
@@ -3726,6 +4743,26 @@ class SonarrCompanionHandler(http.server.BaseHTTPRequestHandler):
                     self._send_json(cancel_job(str(body.get("id") or "")))
                 return
 
+            if path == "/api/jobs/delete":
+                self._send_json(delete_job(str(body.get("id") or "")))
+                return
+
+            if path == "/api/jobs/retry":
+                self._send_json(retry_job(str(body.get("id") or "")))
+                return
+
+            if path == "/api/jobs/purge_hung":
+                val = body.get("value")
+                unit = body.get("unit")
+                if val is not None or unit is not None:
+                    norm_v, norm_u, _ = _normalise_hung_purge_threshold(val, unit)
+                    save_config({"job_hung_purge_value": norm_v, "job_hung_purge_unit": norm_u})
+                    res = purge_hung_jobs(max_age_value=norm_v, max_age_unit=norm_u)
+                else:
+                    res = purge_hung_jobs()
+                self._send_json(res)
+                return
+
             # Quarantine Manager
             if path == "/api/quarantine/purge":
                 self._send_json(purge_quarantine_item(str(body.get("id") or "")))
@@ -3741,12 +4778,29 @@ class SonarrCompanionHandler(http.server.BaseHTTPRequestHandler):
                     self._send_json({"error": "Administrator privileges are required. Click 'Restart as Administrator (UAC)' first."}, status=403)
                     return
                 drives = body.get("drives")
-                jid = submit_job("hdd_defrag", "Spinning HDD Defragmentation", lambda j: _run_hdd_defrag(j, drives))
+                jid = submit_job(
+                    "hdd_defrag",
+                    "Spinning HDD Defragmentation",
+                    lambda j: _run_hdd_defrag(j, drives),
+                    {"drives": drives},
+                )
                 self._send_json({"job_id": jid})
                 return
 
             if path == "/api/maintenance/elevate":
                 self._send_json(restart_as_admin())
+                return
+
+            # Cross-App Peer Scan Notification (Radarr Companion -> Sonarr Companion)
+            if path == "/api/peer/scan_notify":
+                ev = str(body.get("event") or "").strip().lower()
+                peer_app = str(body.get("app") or PEER_APP_NAME)
+                if ev == "scan_finished":
+                    LOGGER.info("Received scan completion signal from %s; waking any waiting disk scan.", peer_app)
+                    PEER_WAKE_EVENT.set()
+                elif ev == "scan_started":
+                    LOGGER.info("Peer %s started a disk scan.", peer_app)
+                self._send_json({"ok": True, "app": APP_NAME})
                 return
 
             # Opt-In Update Check
@@ -3783,17 +4837,34 @@ class SonarrCompanionHandler(http.server.BaseHTTPRequestHandler):
 # ---------------------------------------------------------------------------
 
 def _run_scan_job(job_id: str) -> Dict[str, Any]:
-    update_job(job_id, progress=10, message="Scanning configured library and intake folders...")
-    res = run_full_scan()
-    st = res["stats"]
-    return {
-        "stats": st,
-        "message": (
-            f"Scanned {st['video_files_scanned']} video(s): {st['duplicate_groups']} duplicate(s), "
-            f"{st['stranded_items']} stranded, {st['empty_folders']} empty/stale folder(s), "
-            f"{st.get('stale_season_folders', 0)} stale season folder(s) with video."
-        ),
-    }
+    mutex_handle = None
+    try:
+        mutex_handle = acquire_shared_disk_scan_lock(
+            job_id=job_id,
+            on_wait=lambda msg, _peer: update_job(job_id, progress=2, message=msg),
+            check_cancel=lambda: check_job_cancelled(job_id),
+        )
+        update_job(job_id, progress=5, message="Starting multi-drive scan...")
+        res = run_full_scan(job_id=job_id)
+        st = res["stats"]
+        return {
+            "stats": st,
+            "message": (
+                f"Scanned {st['video_files_scanned']} video(s): {st['duplicate_groups']} duplicate(s), "
+                f"{st['stranded_items']} stranded, {st['empty_folders']} empty/stale folder(s), "
+                f"{st.get('stale_season_folders', 0)} stale season folder(s) with video, "
+                f"{st.get('intake_purged', 0)} empty intake folder(s) auto-purged."
+            ),
+        }
+    finally:
+        if mutex_handle is not None:
+            release_shared_disk_scan_lock(mutex_handle)
+        else:
+            with LOCAL_SCAN_LOCK:
+                if LOCAL_SCAN_STATE.get("job_id") == job_id:
+                    LOCAL_SCAN_STATE["waiting_for_peer"] = False
+                    LOCAL_SCAN_STATE["job_id"] = None
+                    LOCAL_SCAN_STATE["status"] = "Idle"
 
 
 def _queue_duplicate_item(dup: Dict[str, Any]) -> Dict[str, Any]:
@@ -4030,9 +5101,8 @@ def _shutdown_existing_instance(host: str, port: int, timeout_s: float = 8.0) ->
             pass
     except urllib.error.HTTPError as exc:
         if exc.code == 409:
-            LOGGER.warning("Previous session has active jobs running (HTTP 409); waiting briefly before retrying...")
-            # Respect active jobs unless explicitly forced via --force-restart
             if "--force-restart" in sys.argv:
+                LOGGER.warning("Previous session has active jobs running (HTTP 409); forcing shutdown (--force-restart).")
                 req_f = urllib.request.Request(
                     shutdown_url,
                     data=json.dumps({"force": True}).encode("utf-8"),
@@ -4045,7 +5115,10 @@ def _shutdown_existing_instance(host: str, port: int, timeout_s: float = 8.0) ->
                 except Exception:
                     pass
             else:
-                raise RuntimeError("Previous session has active jobs running. Wait for jobs to finish or use Force Close.") from exc
+                LOGGER.warning("Previous session has active jobs running (HTTP 409); keeping existing session active.")
+                if "--no-browser" not in sys.argv and os.environ.get("SC_NO_BROWSER") != "1":
+                    _open_dashboard_tab(f"http://{host}:{port}")
+                sys.exit(0)
     except Exception:
         pass
 
@@ -4061,7 +5134,84 @@ def _shutdown_existing_instance(host: str, port: int, timeout_s: float = 8.0) ->
     LOGGER.warning("Timed out waiting for previous %s session to release port %d.", APP_NAME, port)
 
 
+def _auto_sync_sonarr_on_startup() -> None:
+    """Automatically sync with Sonarr on startup if URL and API key are configured."""
+    try:
+        cfg = load_config(include_secrets=True)
+        url = str(cfg.get("sonarr_url") or "").strip()
+        api_key = str(cfg.get("sonarr_api_key") or "").strip()
+        if not url or not api_key:
+            LOGGER.info("Startup Sonarr auto-sync skipped (Sonarr URL or API key not configured).")
+            return
+        res = sync_sonarr_state(auto_merge_roots=True)
+        LOGGER.info(
+            "Startup Sonarr auto-sync succeeded (%s %s): %d series, %d root folder(s).",
+            res.get("app_name", "Sonarr"),
+            res.get("version", ""),
+            res.get("series_count", 0),
+            res.get("root_folder_count", 0),
+        )
+    except Exception as exc:
+        LOGGER.warning("Startup Sonarr auto-sync failed (Sonarr unreachable or misconfigured): %s", exc)
+
+
+def _focus_existing_browser_window(title_keyword: str = APP_NAME) -> bool:
+    """Attempts to bring an existing browser window containing title_keyword to the foreground on Windows."""
+    if os.name != "nt":
+        return False
+    found_hwnds: List[int] = []
+    try:
+        user32 = ctypes.windll.user32
+        WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.wintypes.BOOL, ctypes.wintypes.HWND, ctypes.wintypes.LPARAM)
+        needle = title_keyword.lower()
+
+        def _enum_cb(hwnd, _lparam):
+            if user32.IsWindowVisible(hwnd):
+                length = user32.GetWindowTextLengthW(hwnd)
+                if length > 0:
+                    buf = ctypes.create_unicode_buffer(length + 1)
+                    user32.GetWindowTextW(hwnd, buf, length + 1)
+                    if needle in buf.value.lower():
+                        found_hwnds.append(hwnd)
+                        return False
+            return True
+
+        user32.EnumWindows(WNDENUMPROC(_enum_cb), 0)
+        if found_hwnds:
+            hwnd = found_hwnds[0]
+            if user32.IsIconic(hwnd):
+                user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+            user32.SetForegroundWindow(hwnd)
+            return True
+    except Exception:
+        return False
+    return False
+
+
 def _open_dashboard_tab(url: str) -> None:
+    try:
+        if _focus_existing_browser_window(APP_NAME):
+            LOGGER.info("Focused existing browser window for %s.", APP_NAME)
+            return
+        opened = webbrowser.open_new_tab(url)
+        if not opened and os.name == "nt":
+            os.startfile(url)
+        LOGGER.info("Opened dashboard in default browser: %s", url)
+    except Exception as exc:
+        LOGGER.warning("Could not open browser tab automatically: %s", exc)
+
+
+def _open_or_reuse_dashboard_tab(url: str, wait_seconds: float = 2.8) -> None:
+    """
+    Waits briefly for an already-open dashboard tab to reconnect and auto-refresh.
+    If an existing tab reconnects, focuses its browser window instead of opening a duplicate tab.
+    """
+    if _CLIENT_CONNECTED_EVENT.wait(timeout=wait_seconds):
+        LOGGER.info("Reused and refreshed existing browser tab for %s (skipped opening duplicate tab).", APP_NAME)
+        _focus_existing_browser_window(APP_NAME)
+        return
+    if _SHUTDOWN_EVENT.is_set():
+        return
     try:
         opened = webbrowser.open_new_tab(url)
         if not opened and os.name == "nt":
@@ -4082,10 +5232,17 @@ def start_server(host: str = BIND_HOST, port: int = BIND_PORT, open_browser: boo
     ensure_dependencies()
     _shutdown_existing_instance(host, port)
     init_db()
+    try:
+        startup_cfg = load_config(include_secrets=False)
+        if startup_cfg.get("job_hung_auto_purge", True):
+            purge_hung_jobs(recover_orphaned_on_startup=True)
+    except Exception as exc:
+        LOGGER.warning("Startup hung-job cleanup skipped: %s", exc)
 
     # Background daemon threads
     threading.Thread(target=_retry_worker_loop, name="sc_retry_worker", daemon=True).start()
     threading.Thread(target=_defrag_scheduler_loop, name="sc_defrag_sched", daemon=True).start()
+    threading.Thread(target=_auto_sync_sonarr_on_startup, name="sc_startup_sync", daemon=True).start()
 
     try:
         _HTTP_SERVER = ThreadingHTTPServer((host, port), SonarrCompanionHandler)
@@ -4096,7 +5253,12 @@ def start_server(host: str = BIND_HOST, port: int = BIND_PORT, open_browser: boo
     url = f"http://{host}:{port}"
     LOGGER.info("%s %s listening on %s", APP_NAME, APP_VERSION, url)
     if open_browser and os.environ.get("SC_NO_BROWSER") != "1":
-        threading.Timer(0.6, _open_dashboard_tab, args=(url,)).start()
+        threading.Thread(
+            target=_open_or_reuse_dashboard_tab,
+            args=(url,),
+            name="sc_browser_handoff",
+            daemon=True,
+        ).start()
     try:
         _HTTP_SERVER.serve_forever()
     except KeyboardInterrupt:
