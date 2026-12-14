@@ -2,7 +2,7 @@
 
 **100% local-first, single-machine Windows 10/11 Pro (64-bit) web utility (`http://127.0.0.1:8086`) that extends Sonarr v3/v4 for multi-drive TV series libraries.**
 
-See the full formatted [User Manual (`MANUAL.html`)](MANUAL.html) for detailed step-by-step instructions.
+See the full formatted [User Manual (PDF)](Sonarr_Companion_User_Manual.pdf) or [User Manual (`MANUAL.html`)](MANUAL.html) for detailed step-by-step instructions.
 
 ---
 
