@@ -50,7 +50,7 @@ except Exception:
     HAS_SEND2TRASH = False
 
 APP_NAME = "Sonarr Companion"
-APP_VERSION = "v1.1.0"
+APP_VERSION = "v1.2.0"
 BIND_HOST = "127.0.0.1"
 BIND_PORT = 8086
 SERVER_INSTANCE_ID = f"{os.getpid()}-{int(time.time() * 1000)}"
@@ -219,6 +219,9 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "auto_register_unmapped": False,
     "auto_purge_empty_intake": True,
     "use_sonarr_quality_profiles": True,
+    "copy_engine": "rf_copy",  # rf_copy (Rust sidecar) | fast_win32 | python
+    "copy_speed_limit_mbs": 0,
+    "verify_copied_files": False,
     "torrent_client": "none",  # none | qbittorrent | transmission | deluge
     "torrent_url": "http://127.0.0.1:8080",
     "torrent_username": "",
@@ -1138,7 +1141,7 @@ def retry_job(job_id: str) -> Dict[str, Any]:
     elif jt in {"series_move", "routing_move"}:
         sid = int(details["series_id"])
         tr = norm_path(str(details["target_root"]))
-        new_jid = submit_job(jt, label, lambda j, s=sid, t=tr: _run_robocopy_series_move(j, s, t), {"series_id": sid, "target_root": tr})
+        new_jid = submit_job(jt, label, lambda j, s=sid, t=tr: _run_series_move(j, s, t), {"series_id": sid, "target_root": tr})
     elif jt == "bulk_delete_series":
         sids = [int(x) for x in (details.get("series_ids") or [])]
         add_ex = bool(details.get("add_exclusion", False))
@@ -2170,8 +2173,288 @@ def evaluate_sonarr_profile_and_cfs(
 
 
 # ---------------------------------------------------------------------------
-# Safe File Operations: Chunked Copy, Atomic Replace & Quarantine
+# Safe File Operations: Rust rf_copy Sidecar, Fast Win32 CopyFileExW & Python Fallback
 # ---------------------------------------------------------------------------
+
+def resolve_rf_copy_executable() -> str:
+    """Locates the optional native Rust rf_copy.exe sidecar next to the app, in PyInstaller bundle, or on PATH."""
+    candidates = [
+        str(BASE_DIR / "rf_copy.exe"),
+        str(BASE_DIR / "rf_copy" / "target" / "release" / "rf_copy.exe"),
+    ]
+    meipass = getattr(sys, "_MEIPASS", "")
+    if meipass:
+        candidates.insert(0, os.path.join(meipass, "rf_copy.exe"))
+    for p in candidates:
+        if p and os.path.isfile(p):
+            return os.path.abspath(p)
+    found = shutil.which("rf_copy.exe")
+    return os.path.abspath(found) if found else ""
+
+
+def _copy_file_rf_sidecar(
+    rf_exe: str,
+    src_path: str,
+    dst_path: str,
+    total_bytes: int,
+    progress_cb=None,
+    cancel_check=None,
+    speed_limit_mbs: int = 0,
+    verify: bool = False,
+    stall_timeout: float = 60.0,
+) -> None:
+    """
+    Runs the native Rust rf_copy.exe sidecar (concurrent double-buffered reader/writer + NTFS pre-allocation)
+    and streams its JSON-Lines stdout progress into progress_cb(copied, total_bytes).
+    """
+    cmd = [rf_exe, "--src", os.path.abspath(src_path), "--dst", os.path.abspath(dst_path)]
+    if int(speed_limit_mbs or 0) > 0:
+        cmd.extend(["--speed-limit-mbs", str(int(speed_limit_mbs))])
+    if verify:
+        cmd.append("--verify")
+
+    state = {"last_copied": 0, "last_progress_ts": time.time(), "cancelled": False, "stalled": False}
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    stop_ctrl = threading.Event()
+
+    def _control_loop() -> None:
+        limit = max(15.0, float(stall_timeout or 60.0))
+        while not stop_ctrl.wait(0.25):
+            if proc.poll() is not None:
+                return
+            if cancel_check:
+                try:
+                    cancel_check()
+                except JobCancelledError:
+                    state["cancelled"] = True
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        pass
+                    return
+            if (time.time() - state["last_progress_ts"]) >= limit:
+                state["stalled"] = True
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+                return
+
+    ctrl_thread = threading.Thread(target=_control_loop, name="sc_rf_ctrl", daemon=True)
+    ctrl_thread.start()
+    try:
+        if proc.stdout:
+            for raw_line in proc.stdout:
+                line = raw_line.strip()
+                if not line.startswith("{"):
+                    continue
+                try:
+                    evt = json.loads(line)
+                except Exception:
+                    continue
+                copied = int(evt.get("copied") or 0)
+                if copied > state["last_copied"]:
+                    state["last_copied"] = copied
+                    state["last_progress_ts"] = time.time()
+                if progress_cb:
+                    progress_cb(min(copied, total_bytes), total_bytes)
+        proc.wait(timeout=10)
+        stderr_out = proc.stderr.read().strip() if proc.stderr else ""
+    finally:
+        stop_ctrl.set()
+        ctrl_thread.join(timeout=1.5)
+
+    if state["cancelled"]:
+        raise JobCancelledError("Cancelled by user.")
+    if state["stalled"]:
+        raise TimeoutError(f"Rust rf_copy stalled with zero progress for {int(stall_timeout)}s: {os.path.basename(src_path)}")
+    if proc.returncode != 0:
+        raise OSError(f"rf_copy.exe exited with code {proc.returncode}: {stderr_out or 'copy failed'}")
+
+
+def _copy_file_win32_fast(
+    src_path: str,
+    dst_path: str,
+    total_bytes: int,
+    progress_cb=None,
+    cancel_check=None,
+    speed_limit_mbs: int = 0,
+    stall_timeout: float = 60.0,
+) -> None:
+    """Native 64-bit Windows CopyFileExW fast copy engine with unbuffered I/O for large files (>= 64 MiB)."""
+    if os.name != "nt":
+        raise RuntimeError("CopyFileExW is Windows-only")
+
+    PROGRESS_CONTINUE = 0
+    PROGRESS_CANCEL = 1
+    COPY_FILE_NO_BUFFERING = 0x00001000
+    is_unc = src_path.startswith("\\\\") or dst_path.startswith("\\\\")
+    use_unbuffered = (total_bytes >= 64 * 1024 * 1024) and (not is_unc)
+
+    LPPROGRESS_ROUTINE = ctypes.WINFUNCTYPE(
+        ctypes.wintypes.DWORD,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.wintypes.DWORD,
+        ctypes.wintypes.DWORD,
+        ctypes.wintypes.HANDLE,
+        ctypes.wintypes.HANDLE,
+        ctypes.c_void_p,
+    )
+    kernel32 = ctypes.windll.kernel32
+    CopyFileExW = kernel32.CopyFileExW
+    CopyFileExW.argtypes = [
+        ctypes.wintypes.LPCWSTR,
+        ctypes.wintypes.LPCWSTR,
+        LPPROGRESS_ROUTINE,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.wintypes.BOOL),
+        ctypes.wintypes.DWORD,
+    ]
+    CopyFileExW.restype = ctypes.wintypes.BOOL
+
+    def _run_once(dw_flags: int) -> Tuple[bool, int]:
+        cancel_flag = ctypes.wintypes.BOOL(0)
+        state = {
+            "started_ts": time.time(),
+            "last_cb_ts": 0.0,
+            "last_bytes": 0,
+            "last_progress_ts": time.time(),
+            "cancelled": False,
+            "stalled": False,
+        }
+
+        def _cb(total_size, transferred, _ss, _st, _sn, _reason, _hs, _hd, _data):
+            if cancel_check:
+                try:
+                    cancel_check()
+                except JobCancelledError:
+                    state["cancelled"] = True
+                    cancel_flag.value = 1
+                    return PROGRESS_CANCEL
+            now_ts = time.time()
+            if transferred > state["last_bytes"]:
+                state["last_bytes"] = transferred
+                state["last_progress_ts"] = now_ts
+            if speed_limit_mbs > 0 and transferred > 0:
+                elapsed = max(0.05, now_ts - state["started_ts"])
+                expected = (transferred / (1024 ** 2)) / float(speed_limit_mbs)
+                if expected > elapsed:
+                    sleep_for = min(1.0, expected - elapsed)
+                    if sleep_for > 0.01:
+                        time.sleep(sleep_for)
+                        now_ts = time.time()
+            if progress_cb and ((now_ts - state["last_cb_ts"]) >= 0.3 or transferred >= total_size):
+                state["last_cb_ts"] = now_ts
+                progress_cb(int(transferred), int(total_size))
+            return PROGRESS_CONTINUE
+
+        cb_ref = LPPROGRESS_ROUTINE(_cb)
+        stop_wd = threading.Event()
+
+        def _watchdog() -> None:
+            limit = max(15.0, float(stall_timeout or 60.0))
+            while not stop_wd.wait(1.0):
+                if cancel_check:
+                    try:
+                        cancel_check()
+                    except JobCancelledError:
+                        state["cancelled"] = True
+                        cancel_flag.value = 1
+                        return
+                if (time.time() - state["last_progress_ts"]) >= limit:
+                    state["stalled"] = True
+                    cancel_flag.value = 1
+                    return
+
+        wd = threading.Thread(target=_watchdog, name="sc_win32_wd", daemon=True)
+        wd.start()
+        try:
+            ok = CopyFileExW(src_path, dst_path, cb_ref, None, ctypes.byref(cancel_flag), dw_flags)
+            win_err = kernel32.GetLastError() if not ok else 0
+        finally:
+            stop_wd.set()
+            wd.join(timeout=1.5)
+
+        if state["cancelled"]:
+            raise JobCancelledError("Cancelled by user.")
+        if state["stalled"]:
+            raise TimeoutError(f"Win32 copy stalled for {int(stall_timeout)}s: {os.path.basename(src_path)}")
+        return bool(ok), int(win_err)
+
+    if use_unbuffered:
+        ok, _err = _run_once(COPY_FILE_NO_BUFFERING)
+        if ok:
+            return
+        try:
+            if os.path.exists(dst_path):
+                os.remove(dst_path)
+        except OSError:
+            pass
+    ok, err_code = _run_once(0)
+    if not ok:
+        raise OSError(f"Win32 CopyFileExW failed (error {err_code}) for {os.path.basename(src_path)}")
+
+
+def _copy_file_python_chunked(
+    src_path: str,
+    dst_path: str,
+    total_bytes: int,
+    progress_cb=None,
+    cancel_check=None,
+    speed_limit_mbs: int = 0,
+) -> None:
+    copied = 0
+    started_ts = time.time()
+    chunk_sz = max(COPY_CHUNK_BYTES, 8 * 1024 * 1024)
+    with open(src_path, "rb") as f_in, open(dst_path, "wb") as f_out:
+        while True:
+            if cancel_check:
+                cancel_check()
+            chunk = f_in.read(chunk_sz)
+            if not chunk:
+                break
+            f_out.write(chunk)
+            copied += len(chunk)
+            if speed_limit_mbs > 0 and copied > 0:
+                elapsed = max(0.05, time.time() - started_ts)
+                expected = (copied / (1024 ** 2)) / float(speed_limit_mbs)
+                if expected > elapsed:
+                    time.sleep(min(1.0, expected - elapsed))
+            if progress_cb:
+                progress_cb(copied, total_bytes)
+        f_out.flush()
+        os.fsync(f_out.fileno())
+
+
+def _verify_files_byte_equal(src_path: str, dst_path: str, cancel_check=None) -> bool:
+    import hashlib
+    h_src = hashlib.sha256()
+    h_dst = hashlib.sha256()
+    buf_sz = 4 * 1024 * 1024
+    with open(src_path, "rb") as fs, open(dst_path, "rb") as fd:
+        while True:
+            if cancel_check:
+                cancel_check()
+            bs = fs.read(buf_sz)
+            bd = fd.read(buf_sz)
+            if not bs and not bd:
+                break
+            if len(bs) != len(bd):
+                return False
+            h_src.update(bs)
+            h_dst.update(bd)
+    return h_src.digest() == h_dst.digest()
+
 
 def safe_move_file(
     src: str,
@@ -2192,6 +2475,12 @@ def safe_move_file(
     os.makedirs(dst_dir, exist_ok=True)
     src_size = os.path.getsize(src)
     tmp_dst = dst + ".sc_tmp"
+    cfg = load_config(include_secrets=False)
+    engine = str(cfg.get("copy_engine") or "rf_copy").strip().lower()
+    if engine not in {"rf_copy", "fast_win32", "python"}:
+        engine = "rf_copy"
+    speed_limit = max(0, int(cfg.get("copy_speed_limit_mbs") or 0))
+    verify_files = bool(cfg.get("verify_copied_files", False))
 
     with track_active_transfer([src, dst, tmp_dst]):
         if same_drive(src, dst):
@@ -2200,25 +2489,54 @@ def safe_move_file(
                 progress_cb(src_size, src_size)
             return dst
 
-        copied = 0
         try:
-            with open(src, "rb") as f_in, open(tmp_dst, "wb") as f_out:
-                while True:
-                    if cancel_check:
-                        cancel_check()
-                    chunk = f_in.read(COPY_CHUNK_BYTES)
-                    if not chunk:
-                        break
-                    f_out.write(chunk)
-                    copied += len(chunk)
-                    if progress_cb:
-                        progress_cb(copied, src_size)
-                f_out.flush()
-                os.fsync(f_out.fileno())
+            used_rf_sidecar = False
+            if os.name == "nt" and engine == "rf_copy":
+                rf_exe = resolve_rf_copy_executable()
+                if rf_exe:
+                    try:
+                        _copy_file_rf_sidecar(
+                            rf_exe, src, tmp_dst, src_size,
+                            progress_cb=progress_cb, cancel_check=cancel_check,
+                            speed_limit_mbs=speed_limit, verify=verify_files, stall_timeout=60.0,
+                        )
+                        used_rf_sidecar = True
+                    except (JobCancelledError, TimeoutError):
+                        raise
+                    except Exception as exc:
+                        LOGGER.warning("Rust rf_copy.exe fallback to Fast Win32 for %s: %s", os.path.basename(src), exc)
+
+            if not used_rf_sidecar:
+                if os.name == "nt" and engine in {"rf_copy", "fast_win32"}:
+                    try:
+                        _copy_file_win32_fast(
+                            src, tmp_dst, src_size,
+                            progress_cb=progress_cb, cancel_check=cancel_check,
+                            speed_limit_mbs=speed_limit, stall_timeout=60.0,
+                        )
+                    except (JobCancelledError, TimeoutError):
+                        raise
+                    except Exception as exc:
+                        LOGGER.warning("Fast Win32 copy fallback to Python chunked copy for %s: %s", os.path.basename(src), exc)
+                        _copy_file_python_chunked(
+                            src, tmp_dst, src_size,
+                            progress_cb=progress_cb, cancel_check=cancel_check,
+                            speed_limit_mbs=speed_limit,
+                        )
+                else:
+                    _copy_file_python_chunked(
+                        src, tmp_dst, src_size,
+                        progress_cb=progress_cb, cancel_check=cancel_check,
+                        speed_limit_mbs=speed_limit,
+                    )
 
             tmp_size = os.path.getsize(tmp_dst)
             if tmp_size != src_size:
                 raise IOError(f"Size verification failed: expected {src_size} B, got {tmp_size} B.")
+
+            if verify_files and not used_rf_sidecar:
+                if not _verify_files_byte_equal(src, tmp_dst, cancel_check=cancel_check):
+                    raise IOError(f"End-to-end SHA-256 verification failed for {os.path.basename(src)}.")
 
             os.replace(tmp_dst, dst)
             os.remove(src)
@@ -3561,7 +3879,7 @@ def _run_intake_route(job_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Module 5: Series Groupings & Two-Phase Robocopy Series Move
+# Module 5: Series Groupings & Rust rf_copy Cross-Drive Series Move
 # ---------------------------------------------------------------------------
 
 def _dir_size_bytes(path: str) -> int:
@@ -3577,7 +3895,7 @@ def _dir_size_bytes(path: str) -> int:
     return total
 
 
-def _run_robocopy_series_move(job_id: str, series_id: int, target_root: str) -> Dict[str, Any]:
+def _run_series_move(job_id: str, series_id: int, target_root: str) -> Dict[str, Any]:
     series_obj = sonarr_request(f"/api/v3/series/{int(series_id)}")
     src_path = norm_path(str(series_obj.get("path") or ""))
     target_root = norm_path(target_root)
@@ -3590,38 +3908,57 @@ def _run_robocopy_series_move(job_id: str, series_id: int, target_root: str) -> 
     os.makedirs(target_root, exist_ok=True)
     if os.path.isdir(src_path):
         src_bytes = max(1, _dir_size_bytes(src_path))
-        update_job(job_id, progress=5, message=f"Moving {series_obj.get('title')} via robocopy...")
+        rf_active = bool(resolve_rf_copy_executable())
+        engine_label = "Rust rf_copy" if rf_active else "Fast Win32"
+        update_job(job_id, progress=5, message=f"Moving {series_obj.get('title')} via {engine_label}...")
 
         if same_drive(src_path, dst_path):
             shutil.move(src_path, dst_path)
             update_job(job_id, progress=85, message="Same-drive move complete. Updating Sonarr...")
         else:
             os.makedirs(dst_path, exist_ok=True)
-            cmd = ["robocopy.exe", src_path, dst_path, "/E", "/MOVE", "/R:2", "/W:3", "/NP", "/NDL", "/NFL"]
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=0x08000000 if os.name == "nt" else 0)
-            _register_job_subprocess(job_id, proc)
-            peak_dst_bytes = 0
-            try:
-                while proc.poll() is None:
-                    if is_job_cancelled(job_id):
-                        proc.terminate()
-                        raise JobCancelledError("Cancelled by user.")
-                    cur_bytes = _dir_size_bytes(dst_path)
-                    if cur_bytes > peak_dst_bytes:
-                        peak_dst_bytes = cur_bytes
-                    pct = min(85.0, 5.0 + (peak_dst_bytes / src_bytes) * 80.0)
-                    update_job(job_id, progress=pct, message=f"Moving {series_obj.get('title')} ({peak_dst_bytes // (1024*1024)} / {src_bytes // (1024*1024)} MB)...")
-                    time.sleep(1.0)
-            finally:
-                _register_job_subprocess(job_id, None)
-            rc = proc.returncode
-            # Robocopy exit codes 0-7 indicate success
-            if rc > 7:
-                stderr_txt = (proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else "")[:300]
-                raise RuntimeError(f"Robocopy failed with exit code {rc}: {stderr_txt}")
-            if os.path.isdir(src_path):
+            file_pairs: List[Tuple[str, str, int]] = []
+            for cur_root, dirnames, filenames in os.walk(src_path):
+                rel_dir = os.path.relpath(cur_root, src_path)
+                target_sub = dst_path if rel_dir == "." else os.path.join(dst_path, rel_dir)
+                os.makedirs(target_sub, exist_ok=True)
+                for fn in filenames:
+                    sf = os.path.join(cur_root, fn)
+                    df = os.path.join(target_sub, fn)
+                    try:
+                        fsz = os.path.getsize(sf)
+                    except OSError:
+                        fsz = 0
+                    file_pairs.append((sf, df, fsz))
+
+            moved_bytes = 0
+            title = str(series_obj.get("title") or folder_name)
+            total_mb = max(1, src_bytes // (1024 * 1024))
+            for idx, (sf, df, fsz) in enumerate(file_pairs, start=1):
+                check_job_cancelled(job_id)
+
+                def _cb(copied_now: int, _file_total: int, base: int = moved_bytes, fname: str = os.path.basename(sf)) -> None:
+                    cur_total = base + int(copied_now)
+                    pct = min(85.0, 5.0 + (cur_total / src_bytes) * 80.0)
+                    update_job(
+                        job_id,
+                        progress=pct,
+                        message=f"Moving {title} [{engine_label}] ({idx}/{len(file_pairs)}): {fname} ({cur_total // (1024*1024)} / {total_mb} MB)...",
+                    )
+
+                safe_move_file(
+                    sf,
+                    df,
+                    progress_cb=_cb,
+                    cancel_check=lambda: check_job_cancelled(job_id),
+                )
+                moved_bytes += fsz
+
+            # Remove now-empty source directory tree bottom-up
+            for cur_root, _, _ in os.walk(src_path, topdown=False):
                 try:
-                    os.rmdir(src_path)
+                    if not os.listdir(cur_root):
+                        os.rmdir(cur_root)
                 except OSError:
                     pass
 
@@ -4211,6 +4548,7 @@ class SonarrCompanionHandler(http.server.BaseHTTPRequestHandler):
                         "is_admin": is_admin(),
                         "has_pymediainfo": HAS_PYMEDIAINFO,
                         "has_send2trash": HAS_SEND2TRASH,
+                        "has_rf_copy": bool(resolve_rf_copy_executable()),
                         "active_jobs": active_jobs_count(),
                         "sonarr_synced_at": _SONARR_CACHE["synced_at"],
                         "sonarr_series_count": len(_SONARR_CACHE["series"]),
@@ -4580,7 +4918,7 @@ class SonarrCompanionHandler(http.server.BaseHTTPRequestHandler):
                     jid = submit_job(
                         "series_move",
                         f"Move Series: {title}",
-                        lambda j, s=sid, tr=target_root: _run_robocopy_series_move(j, s, tr),
+                        lambda j, s=sid, tr=target_root: _run_series_move(j, s, tr),
                         {"series_id": sid, "target_root": target_root},
                     )
                     job_ids.append(jid)
@@ -4697,7 +5035,7 @@ class SonarrCompanionHandler(http.server.BaseHTTPRequestHandler):
                     jid = submit_job(
                         "routing_move",
                         f"Route Series: {title}",
-                        lambda j, s=sid, t=tr: _run_robocopy_series_move(j, s, t),
+                        lambda j, s=sid, t=tr: _run_series_move(j, s, t),
                         {"series_id": sid, "target_root": tr},
                     )
                     job_ids.append(jid)

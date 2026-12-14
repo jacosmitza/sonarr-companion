@@ -570,7 +570,7 @@
         <span class="brand-logo" aria-hidden="true">S</span>
         <div>
           <span class="brand-text">Sonarr</span>
-          <span class="brand-sub">Companion <span id="versionBadge">v1.1.0</span></span>
+          <span class="brand-sub">Companion <span id="versionBadge">v1.2.0</span></span>
         </div>
       </div>
 
@@ -1076,6 +1076,28 @@
         <label class="checkbox-row">
           <input id="chkUseSonarrQualityProfiles" type="checkbox" checked>
           <span>Use Sonarr Quality Profiles &amp; Custom Formats for Duplicate Scoring</span>
+        </label>
+      </div>
+
+      <div class="card">
+        <div class="card-header"><h3>Cross-Drive Transfer Engine</h3></div>
+        <div class="grid-2">
+          <div class="form-row">
+            <label for="selCopyEngine">Copy Engine</label>
+            <select id="selCopyEngine">
+              <option value="rf_copy">Rust Sidecar (rf_copy.exe — Pipelined Double-Buffered I/O, Default)</option>
+              <option value="fast_win32">Fast Win32 Native (CopyFileExW Unbuffered, Auto-Fallback)</option>
+              <option value="python">Python Buffered Chunked Copy (8 MiB Fallback)</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label for="inpCopySpeedLimitMbs">Transfer Speed Limit (MB/s, 0 = Unlimited)</label>
+            <input id="inpCopySpeedLimitMbs" type="number" min="0" max="5000" value="0">
+          </div>
+        </div>
+        <label class="checkbox-row">
+          <input id="chkVerifyCopiedFiles" type="checkbox">
+          <span>Verify copied files end-to-end before replacing source (hash check)</span>
         </label>
       </div>
 
@@ -1852,6 +1874,9 @@
       $("chkAutoRegister").checked = Boolean(c.auto_register_unmapped);
       $("chkAutoPurgeEmptyIntake").checked = c.auto_purge_empty_intake !== false;
       $("chkUseSonarrQualityProfiles").checked = c.use_sonarr_quality_profiles !== false;
+      $("selCopyEngine").value = c.copy_engine || "rf_copy";
+      $("inpCopySpeedLimitMbs").value = Number(c.copy_speed_limit_mbs || 0);
+      $("chkVerifyCopiedFiles").checked = Boolean(c.verify_copied_files);
       $("updateCheckResult").textContent = "";
     }
 
@@ -2417,7 +2442,10 @@
             min_episode_mb: Number($("inpMinEpisodeMb").value || 45),
             auto_register_unmapped: $("chkAutoRegister").checked,
             auto_purge_empty_intake: $("chkAutoPurgeEmptyIntake").checked,
-            use_sonarr_quality_profiles: $("chkUseSonarrQualityProfiles").checked
+            use_sonarr_quality_profiles: $("chkUseSonarrQualityProfiles").checked,
+            copy_engine: $("selCopyEngine").value || "rf_copy",
+            copy_speed_limit_mbs: Math.max(0, Math.floor(Number($("inpCopySpeedLimitMbs").value || 0)) || 0),
+            verify_copied_files: $("chkVerifyCopiedFiles").checked
           });
           $("dlgSettings").close();
           toast("Settings saved.", "ok");
