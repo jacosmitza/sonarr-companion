@@ -1,0 +1,62 @@
+# Author: Jaco Smit & Google Gemini
+# Date: 2026-12-14
+#
+# Builds the native 64-bit Windows rf_copy.exe sidecar (inspired by gelenmedya/rustyfiles, MIT)
+# on GitHub-hosted windows-latest runners for bundling into Radarr Companion & Sonarr Companion.
+
+name: Build rf_copy Windows Sidecar
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'rf_copy/**'
+      - '.github/workflows/build-rf-copy.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build-rf-copy:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify Rust toolchain
+        shell: pwsh
+        run: |
+          rustc --version
+          cargo --version
+
+      - name: Build rf_copy.exe (release, x86_64-pc-windows-msvc)
+        shell: pwsh
+        run: |
+          cargo build --release --manifest-path rf_copy/Cargo.toml
+
+      - name: Smoke-test rf_copy.exe
+        shell: pwsh
+        run: |
+          $exe = "rf_copy/target/release/rf_copy.exe"
+          & $exe --version
+          $tmp = Join-Path $env:TEMP "rf_copy_smoke"
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+          $src = Join-Path $tmp "src.bin"
+          $dst = Join-Path $tmp "dst.bin"
+          [byte[]]$bytes = New-Object byte[] (4MB)
+          (New-Object System.Random).NextBytes($bytes)
+          [System.IO.File]::WriteAllBytes($src, $bytes)
+          & $exe --src $src --dst $dst --verify
+          if ($LASTEXITCODE -ne 0) { throw "rf_copy smoke test failed with exit code $LASTEXITCODE" }
+          if ((Get-Item $dst).Length -ne 4MB) { throw "Size mismatch after rf_copy smoke test" }
+          Remove-Item -Recurse -Force $tmp
+
+      - name: Upload rf_copy.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rf_copy-win64
+          path: |
+            rf_copy/target/release/rf_copy.exe
+            rf_copy/LICENSE-RUSTYFILES.txt
+          retention-days: 90
