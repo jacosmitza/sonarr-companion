@@ -1,14 +1,17 @@
 <!-- Author: Jaco Smit & Google Gemini -->
-<!-- Date: 2026-12-01 -->
+<!-- Date: 2026-12-22 -->
 <!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Sonarr Companion</title>
+  <meta name="color-scheme" content="dark">
+  <title>Sonarr Companion — Multi-Drive TV Series Organiser</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%2335c5f4'/%3E%3Ctext x='16' y='22' text-anchor='middle' font-family='Segoe UI,Arial,sans-serif' font-size='19' font-weight='900' fill='%23111111'%3ES%3C/text%3E%3C/svg%3E">
   <style>
     :root {
-      /* Radarr Companion Layout + Sonarr Dark Theme Palette */
+      color-scheme: dark;
+      /* Radarr Companion Dark Chrome + Sonarr Brand Accent */
       --bg: #202020;
       --sidebar-bg: #262626;
       --topbar-bg: #2a2a2a;
@@ -17,9 +20,15 @@
       --panel-2: #1d1d1d;
       --border: #3a3a3a;
       --text: #e6e6e6;
+      --muted: #9b9b9b;
       --text-muted: #9b9b9b;
       --accent: #35c5f4;
+      --accent-hover: #26b4e3;
       --accent-2: #5d9cec;
+      --blue: #5d9cec;
+      --green: #27c24c;
+      --amber: #f0ad4e;
+      --red: #f05050;
       --warn: #f0ad4e;
       --success: #27c24c;
       --danger: #f05050;
@@ -28,6 +37,21 @@
       --topbar-h: 58px;
     }
     * { box-sizing: border-box; }
+    html { scrollbar-gutter: stable; }
+    .skip-link {
+      position: absolute;
+      left: -9999px;
+      top: 8px;
+      z-index: 100;
+      background: var(--accent);
+      color: #111;
+      padding: 8px 14px;
+      border-radius: 4px;
+      font-weight: 700;
+      text-decoration: none;
+    }
+    .skip-link:focus-visible { left: 12px; outline: 2px solid #fff; outline-offset: 2px; }
+    :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
     body {
       margin: 0;
       padding: 0;
@@ -225,13 +249,13 @@
       flex-wrap: wrap;
       gap: 8px;
       align-items: center;
-      padding: 9px 22px;
+      padding: 10px 22px;
       background: #242424;
       border-bottom: 1px solid #181818;
       font-size: 12px;
     }
 
-    .pill {
+    .badge, .pill {
       display: inline-flex;
       align-items: center;
       gap: 5px;
@@ -239,17 +263,34 @@
       border-radius: 3px;
       font-size: 11px;
       font-weight: 700;
-      letter-spacing: 0.2px;
+      text-transform: uppercase;
+      letter-spacing: 0.3px;
+      font-variant-numeric: tabular-nums;
       background: var(--surface-alt);
       border: 1px solid var(--border);
-      color: var(--text-muted);
+      color: var(--muted);
     }
-    .pill.ok { color: #4ade80; border-color: rgba(39,194,76,0.35); background: rgba(39,194,76,0.14); }
-    .pill.warn { color: var(--warn); border-color: rgba(240,173,78,0.38); background: rgba(240,173,78,0.14); }
-    .pill.danger { color: #f87171; border-color: rgba(240,80,80,0.35); background: rgba(240,80,80,0.14); }
-    .pill.info { color: var(--accent); border-color: rgba(53,197,244,0.38); background: rgba(53,197,244,0.14); }
+    .badge-online, .pill.ok { background: rgba(39, 194, 76, 0.16); color: #4ade80; border-color: rgba(39, 194, 76, 0.3); }
+    .badge-offline, .pill.danger { background: rgba(240, 80, 80, 0.16); color: #f87171; border-color: rgba(240, 80, 80, 0.3); }
+    .badge-drive { background: rgba(93, 156, 236, 0.16); color: #7bb4f7; border-color: rgba(93, 156, 236, 0.3); }
+    .badge-warn, .pill.warn { background: rgba(240, 173, 78, 0.15); color: var(--amber); border-color: rgba(240, 173, 78, 0.34); }
+    .pill.info { background: rgba(53, 197, 244, 0.15); color: var(--accent); border-color: rgba(53, 197, 244, 0.34); }
+    button.badge-btn {
+      border: 1px dashed currentColor;
+      padding: 2px 9px;
+      border-radius: 3px;
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.3px;
+      cursor: pointer;
+      line-height: 1.4;
+      background: transparent;
+      font-variant-numeric: tabular-nums;
+    }
+    button.badge-btn:hover { filter: brightness(1.2); background: rgba(255, 255, 255, 0.04); }
 
-    .toolbar {
+    .topbar-actions, .toolbar {
       display: flex;
       align-items: center;
       gap: 8px;
@@ -260,7 +301,7 @@
       color: var(--text);
       border: 1px solid #454545;
       border-radius: var(--radius);
-      padding: 7px 13px;
+      padding: 8px 14px;
       font-size: 13px;
       font-weight: 600;
       cursor: pointer;
@@ -271,49 +312,89 @@
     }
     button:hover { background: #3b3b3b; }
     button:disabled { opacity: 0.48; cursor: not-allowed; filter: none; }
-    .btn-primary { background: var(--accent-2); border-color: var(--accent-2); color: #fff; }
-    .btn-primary:hover { background: #4a8be0; }
+    .btn-primary { background: var(--blue); border-color: var(--blue); color: #fff; }
+    .btn-primary:hover { filter: brightness(1.08); background: var(--blue); }
     .btn-accent { background: var(--accent); border-color: var(--accent); color: #111; font-weight: 700; }
-    .btn-accent:hover { background: #26b4e3; }
-    .btn-success { background: var(--success); border-color: var(--success); color: #fff; font-weight: 600; }
-    .btn-success:hover { filter: brightness(1.08); }
-    .btn-warn { background: var(--warn); border-color: var(--warn); color: #111; font-weight: 600; }
-    .btn-danger { background: var(--danger); border-color: var(--danger); color: #fff; }
+    .btn-accent:hover { background: var(--accent-hover); }
+    .btn-success, .btn-green { background: var(--green); border-color: var(--green); color: #fff; font-weight: 600; }
+    .btn-success:hover, .btn-green:hover { filter: brightness(1.08); background: var(--green); }
+    .btn-warn { background: var(--amber); border-color: var(--amber); color: #111; font-weight: 600; }
+    .btn-warn:hover { filter: brightness(1.08); background: var(--amber); }
+    .btn-danger { background: var(--red); border-color: var(--red); color: #fff; }
+    .btn-danger:hover { filter: brightness(1.08); background: var(--red); }
+    .btn-secondary { background: var(--surface-alt); border: 1px solid #454545; color: var(--text); }
+    .btn-secondary:hover { background: #3b3b3b; }
     .btn-sm { padding: 5px 10px; font-size: 12px; }
 
-    #progressBanner {
-      display: none;
+    /* Always-Visible Radarr-Style Live Job Progress Banner */
+    .job-banner {
       background: var(--surface);
-      border-bottom: 1px solid var(--border);
-      border-left: 3px solid var(--accent);
-      padding: 10px 22px;
-      align-items: center;
+      border: 1px solid var(--border);
+      border-left: 3px solid var(--blue);
+      border-radius: 4px;
+      padding: 12px 16px;
+      margin-bottom: 16px;
+    }
+    .job-banner.is-active { border-left-color: var(--accent); }
+    .job-row {
+      display: flex;
       justify-content: space-between;
-      gap: 12px;
+      align-items: center;
+      gap: 10px;
+      font-size: 12px;
+      margin-bottom: 6px;
     }
-    #progressBanner.active { display: flex; }
-    .progress-track {
-      flex: 1;
-      max-width: 360px;
+    progress.job-progress {
+      width: 100%;
       height: 8px;
-      background: #141414;
-      border-radius: 999px;
-      overflow: hidden;
+      accent-color: var(--accent);
+      display: block;
     }
-    .progress-fill {
-      height: 100%;
-      width: 0%;
-      background: linear-gradient(90deg, var(--accent-2), var(--accent));
-      transition: width 0.25s ease;
+    .naming-box {
+      background: #1b1b1b;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 8px 12px;
+      font-family: Consolas, monospace;
+      font-size: 12px;
+      color: var(--text);
+      word-break: break-all;
+      margin-top: 6px;
+      margin-bottom: 12px;
     }
 
     main.sonarr-main {
-      padding: 20px 24px 48px;
+      padding: 20px 24px 165px;
       width: 100%;
       max-width: none;
     }
     section.panel { display: none; }
     section.panel.active { display: block; }
+
+    .page-heading {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 10px;
+    }
+    .page-heading h1 {
+      margin: 0;
+      font-size: 20px;
+      font-weight: 500;
+      color: #ffffff;
+    }
+    .results-bar {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 14px;
+      font-size: 13px;
+      color: var(--muted);
+    }
 
     .card {
       background: var(--surface);
@@ -349,6 +430,8 @@
       border-radius: 4px;
       padding: 15px 16px;
       margin-bottom: 14px;
+      content-visibility: auto;
+      contain-intrinsic-size: auto 160px;
     }
     .dup-header {
       display: flex;
@@ -418,6 +501,7 @@
       width: 100%;
       border-collapse: collapse;
       font-size: 13px;
+      font-variant-numeric: tabular-nums;
     }
     th, td {
       text-align: left;
@@ -451,76 +535,137 @@
     .input-group input { flex: 1; }
     .checkbox-row { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; cursor: pointer; }
 
-    dialog {
+    /* Native HTML5 <dialog> Modal System (Radarr Dark Style) */
+    dialog.app-dialog {
       background: #252525;
       color: var(--text);
       border: 1px solid #444;
       border-radius: 4px;
-      padding: 0;
-      width: min(920px, 94vw);
+      max-width: 940px;
+      width: calc(100% - 40px);
       max-height: 90vh;
-      box-shadow: 0 20px 55px rgba(0,0,0,0.78);
+      overflow-y: auto;
+      scrollbar-gutter: stable;
+      padding: 20px 22px;
+      box-shadow: 0 20px 55px rgba(0, 0, 0, 0.78);
     }
-    dialog::backdrop { background: rgba(0,0,0,0.72); backdrop-filter: blur(2px); }
-    dialog.modal-full {
+    dialog.app-dialog.modal-lg { max-width: 1140px; }
+    dialog.app-dialog.modal-sm { max-width: 520px; }
+    dialog.app-dialog.modal-full {
+      max-width: none;
       width: calc(100vw - 24px);
       height: calc(100vh - 24px);
-      max-width: none;
       max-height: calc(100vh - 24px);
     }
-    .modal-head {
-      padding: 14px 18px;
-      border-bottom: 1px solid var(--border);
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      background: #222;
-    }
-    .modal-head h3 { margin: 0; font-size: 17px; font-weight: 600; color: var(--accent); }
-    .modal-body {
-      padding: 16px 20px;
-      overflow-y: auto;
-      max-height: calc(90vh - 115px);
-    }
-    dialog.modal-full .modal-body {
-      max-height: calc(100vh - 135px);
-      height: calc(100vh - 135px);
+    dialog.app-dialog.modal-full[open] {
       display: flex;
       flex-direction: column;
-      gap: 14px;
     }
-    .modal-foot {
-      padding: 12px 18px;
-      border-top: 1px solid var(--border);
+    dialog.app-dialog.modal-full .library-full-grid {
+      flex: 1;
+      min-height: 0;
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 16px;
+    }
+    dialog.app-dialog.modal-full .library-full-grid > section.card {
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      margin-bottom: 0;
+    }
+    dialog.app-dialog.modal-full .folder-list {
+      max-height: none;
+      flex: 1;
+      min-height: 160px;
+      overflow-y: auto;
+    }
+    dialog.app-dialog::backdrop { background: rgba(0, 0, 0, 0.72); backdrop-filter: blur(2px); }
+    .modal-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 16px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--border);
+    }
+    .modal-header h3 { margin: 0; font-size: 17px; font-weight: 600; color: var(--accent); }
+    .modal-footer-bar {
       display: flex;
       justify-content: flex-end;
       gap: 8px;
-      background: #222;
-    }
-
-    .drive-pies {
-      margin-top: auto;
-      display: flex;
-      justify-content: flex-end;
-      gap: 10px;
-      flex-wrap: wrap;
-      padding-top: 10px;
+      margin-top: 16px;
+      padding-top: 12px;
       border-top: 1px solid var(--border);
     }
-    .pie-card {
+
+    /* Bottom-Right Floating Drive Storage Pie Charts (Radarr Companion Style) */
+    section.drive-pies-dock {
+      position: fixed;
+      right: 18px;
+      bottom: 18px;
+      z-index: 12;
+      background: rgba(34, 34, 34, 0.94);
+      border: 1px solid #3f3f3f;
+      border-radius: 6px;
+      padding: 10px 12px;
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
+      max-width: calc(100vw - 260px);
+    }
+    .drive-pies-title {
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.6px;
+      color: var(--muted);
+      margin-bottom: 8px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+    }
+    .drive-pies-grid {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      justify-content: flex-end;
+    }
+    .drive-pie-card {
+      width: 100px;
+      height: 100px;
       background: #1b1b1b;
       border: 1px solid #383838;
       border-radius: 6px;
-      padding: 8px 12px;
+      padding: 5px;
       display: flex;
+      flex-direction: column;
       align-items: center;
-      gap: 10px;
+      justify-content: center;
+      position: relative;
+      text-align: center;
+    }
+    .drive-pie-card.offline { border-color: rgba(240, 80, 80, 0.5); opacity: 0.8; }
+    .drive-pie-svg { width: 58px; height: 58px; display: block; }
+    .drive-pie-label {
+      font-size: 11px;
+      font-weight: 700;
+      color: #fff;
+      margin-top: 2px;
+      line-height: 1.1;
+    }
+    .drive-pie-sub {
+      font-size: 9px;
+      color: var(--muted);
+      line-height: 1.15;
+      white-space: nowrap;
+      font-variant-numeric: tabular-nums;
     }
 
     .toast-container {
       position: fixed;
-      bottom: 18px;
-      right: 18px;
+      top: 70px;
+      right: 20px;
       display: flex;
       flex-direction: column;
       gap: 8px;
@@ -534,14 +679,14 @@
       border-radius: var(--radius);
       min-width: 260px;
       max-width: 420px;
-      box-shadow: 0 8px 24px rgba(0,0,0,0.5);
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
     }
-    .toast.ok { border-left-color: var(--success); }
-    .toast.warn { border-left-color: var(--warn); }
-    .toast.err { border-left-color: var(--danger); }
+    .toast.ok { border-left-color: var(--green); }
+    .toast.warn { border-left-color: var(--amber); }
+    .toast.err { border-left-color: var(--red); }
 
-    .empty-state { text-align: center; padding: 32px 16px; color: var(--text-muted); }
-    .folder-list { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 6px; }
+    .empty-state { text-align: center; padding: 32px 16px; color: var(--muted); }
+    .folder-list { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 6px; scrollbar-gutter: stable; }
     .folder-item {
       display: flex;
       align-items: center;
@@ -553,16 +698,31 @@
       border-radius: var(--radius);
     }
     .folder-item.ignored { opacity: 0.6; border-style: dashed; }
+    .sidebar-count, .score-pill, #progressPct { font-variant-numeric: tabular-nums; }
 
+    @media (max-width: 900px) {
+      dialog.app-dialog.modal-full .library-full-grid { grid-template-columns: 1fr; }
+    }
     @media (max-width: 820px) {
       aside.sonarr-sidebar { position: static; width: 100%; border-right: none; border-bottom: 1px solid #161616; }
       .app-shell { flex-direction: column; }
       .workspace-col { margin-left: 0; }
       .file-row { grid-template-columns: 1fr; }
+      section.drive-pies-dock { position: static; margin: 16px 24px 24px; max-width: none; }
+      main.sonarr-main { padding-bottom: 24px; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+        scroll-behavior: auto !important;
+      }
     }
   </style>
 </head>
 <body>
+  <a class="skip-link" href="#mainContent">Skip to main content</a>
   <div class="app-shell">
     <!-- Radarr-Style Left Navigation Sidebar -->
     <aside class="sonarr-sidebar" aria-label="Main navigation">
@@ -576,7 +736,7 @@
 
       <nav class="tabs sidebar-nav" role="tablist" aria-label="Primary sections">
         <div class="nav-section-label">Library</div>
-        <button type="button" class="sidebar-item active" data-tab="duplicates">
+        <button type="button" class="sidebar-item active" data-tab="duplicates" aria-current="page">
           <span>Duplicates</span>
           <span id="tabDupCount" class="sidebar-count">0</span>
         </button>
@@ -596,6 +756,7 @@
         </button>
         <button id="btnOpenDrives" type="button" class="sidebar-item">
           <span>Library &amp; Drives</span>
+          <span id="folderCountBadge" class="sidebar-count">0</span>
         </button>
 
         <div class="nav-section-label">System</div>
@@ -605,12 +766,16 @@
         </button>
         <button type="button" class="sidebar-item" data-tab="quarantine">
           <span>Quarantine</span>
+          <span id="quarantineCountBadge" class="sidebar-count">0</span>
         </button>
         <button type="button" class="sidebar-item" data-tab="maintenance">
           <span>HDD Maintenance</span>
         </button>
         <button id="btnOpenSettings" type="button" class="sidebar-item">
           <span>Settings</span>
+        </button>
+        <button id="btnOpenUpdateCheck" type="button" class="sidebar-item">
+          <span>Check Updates</span>
         </button>
       </nav>
 
@@ -627,57 +792,75 @@
     <div class="workspace-col">
       <header class="sonarr-topbar">
         <div class="topbar-search-wrap">
-          <input id="globalSearchInput" type="search" placeholder="Filter duplicates, series, episodes, paths, or drives..." aria-label="Filter items">
+          <input id="globalSearchInput" type="search" placeholder="Search duplicates &amp; stranded intake by series, episode, drive, or path..." aria-label="Filter items">
         </div>
-        <div class="toolbar">
-          <button id="btnSyncSonarr" type="button" class="btn-primary">Sync Sonarr</button>
-          <button id="btnRunScan" type="button" class="btn-accent">Scan All Drives</button>
+        <div class="topbar-actions">
+          <button id="btnSyncSonarr" type="button" class="btn-secondary">Sync Sonarr</button>
+          <button id="btnRunScan" type="button" class="btn-accent">Scan All Online Drives</button>
         </div>
       </header>
 
-      <section class="status-strip" aria-label="System status">
-        <span id="sonarrStatusBadge" class="pill">Sonarr: Not synced</span>
-        <span id="adminBadge" class="pill">Standard User</span>
-        <span class="pill">127.0.0.1:8086 &bull; Zero Telemetry</span>
+      <section class="status-strip" aria-label="System status" aria-live="polite">
+        <span id="capBadge" class="badge badge-drive">Checking engine...</span>
+        <span id="sonarrStatusBadge" class="badge badge-warn">Sonarr: Not Synced</span>
+        <span id="copyEngineBadge" class="badge badge-drive">Fast Copy: Checking...</span>
+        <span id="autoScanBadge" class="badge badge-online">Auto-Scan: 5m</span>
+        <span id="adminBadge" class="badge badge-warn">Standard User</span>
+        <button type="button" id="jobStatusBadge" class="badge-btn badge-drive" title="Click to open the Job Queue and retry schedule">Activity: Idle</button>
+        <span id="peerDiskStatusBadge" class="badge badge-warn" style="display:none;" title="Live disk coordination status with Radarr Companion">Radarr Companion: Idle</span>
+        <span id="offlineDrivesBadge" class="badge badge-offline" style="display:none;">Offline: None</span>
+        <button type="button" id="missingFoldersBadge" class="badge-btn badge-warn" style="display:none;" title="Click to recreate or ignore missing folders on online drives">Missing Folders: 0</button>
       </section>
 
-      <div id="progressBanner" role="status" aria-live="polite">
-        <div>
-          <strong id="progressLabel">Working...</strong>
-          <span id="progressMessage" class="muted"></span>
-        </div>
-        <div class="progress-track"><div id="progressFill" class="progress-fill"></div></div>
-        <span id="progressPct" class="mono">0%</span>
-        <button id="btnCancelActiveJob" type="button" class="btn-sm btn-danger">Cancel</button>
-      </div>
+      <main id="mainContent" class="sonarr-main">
+        <!-- Live Current Status & Progress Panel (Radarr Companion Style) -->
+        <section id="progressBanner" class="job-banner" aria-label="Current action and progress" aria-live="polite">
+          <div class="job-row">
+            <span><strong id="progressLabel" style="color:var(--accent);">Current Status:</strong> <span id="progressMessage">Idle &mdash; ready.</span></span>
+            <div style="display:flex; align-items:center; gap:10px;">
+              <strong id="progressPct">0%</strong>
+              <button id="btnCancelActiveJob" type="button" class="btn-danger btn-sm" style="display:none;">Cancel</button>
+            </div>
+          </div>
+          <progress id="progressBar" class="job-progress" value="0" max="100"></progress>
+        </section>
 
-      <main class="sonarr-main">
     <!-- TAB 1: DUPLICATES -->
     <section id="panel-duplicates" class="panel active">
-      <div class="card">
-        <div class="card-header">
-          <div>
-            <h2>Smart Multi-Drive Episode Duplicate Eliminator</h2>
-            <div class="muted">Matches episodes by Sonarr TVDB/Series ID + SxxExx / Daily / Anime numbering and ranks stream quality via MediaInfo &amp; metadata.</div>
-          </div>
-          <div class="toolbar">
-            <button id="btnApproveAllDups" type="button" class="btn-success">Approve All</button>
-          </div>
+      <div class="page-heading">
+        <h1>TV Series &mdash; Duplicate Review &amp; Quality Ranking</h1>
+        <div class="toolbar">
+          <button id="btnApproveAllDups" type="button" class="btn-accent">Approve All Safe Swaps</button>
         </div>
-        <div id="duplicatesContainer"></div>
       </div>
+      <div class="results-bar">
+        <span id="scanResultsSummary">Matches episodes by Sonarr TVDB/Series ID + SxxExx / Daily / Anime numbering and ranks stream quality via MediaInfo &amp; Sonarr Quality Profiles.</span>
+      </div>
+      <div id="duplicatesContainer"></div>
     </section>
 
     <!-- TAB 2: INTAKE TRIAGE -->
     <section id="panel-intake" class="panel">
+      <div class="page-heading">
+        <h1>Intake Triage &amp; Unimported Series</h1>
+        <div class="toolbar">
+          <button id="btnRouteAllIntake" type="button" class="btn-green">Route All Stranded</button>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2>Unimported Series in Library Root Folders</h2>
+            <div class="muted">Series folders sitting inside your configured Sonarr root folders that are not yet imported into Sonarr (or duplicate an already-tracked show).</div>
+          </div>
+        </div>
+        <div id="unimportedSeriesContainer"></div>
+      </div>
       <div class="card">
         <div class="card-header">
           <div>
             <h2>Stranded Intake Triage (Single Episodes &amp; Season Packs)</h2>
             <div class="muted">Routes stranded non-sample episodes and season packs into Sonarr's established Series/Season folder or your Default Staging Folder.</div>
-          </div>
-          <div class="toolbar">
-            <button id="btnRouteAllIntake" type="button" class="btn-success">Route All</button>
           </div>
         </div>
         <div id="intakeContainer"></div>
@@ -686,20 +869,20 @@
 
     <!-- TAB 3: SERIES GROUPINGS -->
     <section id="panel-groups" class="panel">
-      <div class="card">
-        <div class="card-header">
-          <div>
-            <h2>Series Groupings &amp; Root Folder Manager</h2>
-            <div class="muted">Organise TV series into logical root folders by Sonarr Tags, Networks/Genres, or Custom Series Groups.</div>
-          </div>
-          <div class="toolbar">
-            <label class="checkbox-row">
-              <input id="chkSkipZeroKb" type="checkbox" checked>
-              <span>Skip 0 KB / Unaired Series</span>
-            </label>
-            <button id="btnRefreshGroups" type="button">Refresh</button>
-          </div>
+      <div class="page-heading">
+        <h1>Series Groupings &amp; Root Folder Manager</h1>
+        <div class="toolbar">
+          <label class="checkbox-row">
+            <input id="chkSkipZeroKb" type="checkbox" checked>
+            <span>Skip 0 KB / Unaired Series</span>
+          </label>
+          <button id="btnRefreshGroups" type="button" class="btn-secondary">Refresh</button>
         </div>
+      </div>
+      <div class="results-bar">
+        <span>Organise TV series into logical root folders by Sonarr Tags, Networks/Genres, or Custom Series Groups.</span>
+      </div>
+      <div>
 
         <div class="grid-2">
           <div class="card">
@@ -770,18 +953,18 @@
 
     <!-- TAB 4: ROUTING FLOWS -->
     <section id="panel-routing" class="panel">
-      <div class="card">
-        <div class="card-header">
-          <div>
-            <h2>Routing Flows &amp; Priority Rules Engine</h2>
-            <div class="muted">Evaluate priority-ordered rules against your Sonarr library and queue safe cross-drive relocations.</div>
-          </div>
-          <div class="toolbar">
-            <button id="btnImportSonarrFilters" type="button">Import Sonarr Custom Filters</button>
-            <button id="btnPreviewRouting" type="button" class="btn-primary">Dry-Run Preview</button>
-            <button id="btnApplyRouting" type="button" class="btn-success">Queue Relocations</button>
-          </div>
+      <div class="page-heading">
+        <h1>Routing Flows &amp; Priority Rules Engine</h1>
+        <div class="toolbar">
+          <button id="btnImportSonarrFilters" type="button" class="btn-secondary">Import Sonarr Custom Filters</button>
+          <button id="btnPreviewRouting" type="button" class="btn-accent">Dry-Run Preview</button>
+          <button id="btnApplyRouting" type="button" class="btn-green">Queue Relocations</button>
         </div>
+      </div>
+      <div class="results-bar">
+        <span>Evaluate priority-ordered rules against your Sonarr library and queue safe cross-drive relocations.</span>
+      </div>
+      <div>
 
         <div class="card">
           <div class="card-header"><h3>Add / Edit Routing Rule</h3></div>
@@ -846,37 +1029,39 @@
 
     <!-- TAB 5: EMPTY PRUNING -->
     <section id="panel-empty" class="panel">
-      <div class="card">
-        <div class="card-header">
-          <div>
-            <h2>Empty / No-Video Series &amp; Season Folder Pruning</h2>
-            <div class="muted">Reversibly quarantines leftover non-video files (.nfo, .jpg, .srt) before removing empty directories.</div>
-          </div>
-          <div class="toolbar">
-            <label class="checkbox-row">
-              <input id="chkIncludeSonarrTracked" type="checkbox">
-              <span>Include SONARR TRACKED in Bulk Prune</span>
-            </label>
-            <button id="btnBulkPruneEmpty" type="button" class="btn-warn">Bulk Prune Eligible</button>
-          </div>
+      <div class="page-heading">
+        <h1>Empty / No-Video Series &amp; Season Folder Pruning</h1>
+        <div class="toolbar">
+          <label class="checkbox-row">
+            <input id="chkIncludeSonarrTracked" type="checkbox">
+            <span>Include SONARR TRACKED in Bulk Prune</span>
+          </label>
+          <button id="btnBulkPruneEmpty" type="button" class="btn-warn">Bulk Prune Eligible</button>
+          <button id="btnRunFullLibraryMaint" type="button" class="btn-green">Run Full Library Maintenance</button>
         </div>
+      </div>
+      <div class="results-bar">
+        <span>Reversibly quarantines leftover non-video files (.nfo, .jpg, .srt) before removing empty directories.</span>
+      </div>
+      <div class="card">
         <div id="emptyFoldersContainer"></div>
       </div>
     </section>
 
     <!-- TAB 6: MAINTENANCE -->
     <section id="panel-maintenance" class="panel">
-      <div class="card">
-        <div class="card-header">
-          <div>
-            <h2>Library Maintenance — Spinning HDD Defragmentation</h2>
-            <div class="muted">Detects physical disk media types via Windows PowerShell and strictly skips SSDs and unverified drives.</div>
-          </div>
-          <div class="toolbar">
-            <button id="btnElevateAdmin" type="button" class="btn-warn">Restart as Administrator (UAC)</button>
-            <button id="btnRunDefrag" type="button" class="btn-primary">Run HDD Defrag Now</button>
-          </div>
+      <div class="page-heading">
+        <h1>Library Maintenance &mdash; Spinning HDD Defragmentation</h1>
+        <div class="toolbar">
+          <button id="btnRunFullLibraryMaint2" type="button" class="btn-green">Run Full Library Maintenance</button>
+          <button id="btnElevateAdmin" type="button" class="btn-secondary">Restart as Administrator (UAC)</button>
+          <button id="btnRunDefrag" type="button" class="btn-accent">Run HDD Defrag Now</button>
         </div>
+      </div>
+      <div class="results-bar">
+        <span>Detects physical disk media types via Windows PowerShell and strictly skips SSDs and unverified drives.</span>
+      </div>
+      <div class="card">
         <div class="grid-2">
           <div class="form-row">
             <label for="selDefragSchedule">Automated Defrag Schedule</label>
@@ -892,7 +1077,7 @@
             <label for="inpContigPath">Sysinternals contig64.exe Path (optional; falls back to defrag.exe)</label>
             <div class="input-group">
               <input id="inpContigPath" type="text" placeholder="Leave blank to auto-detect or use Windows defrag.exe">
-              <button id="btnSaveMaintenance" type="button" class="btn-primary">Save</button>
+              <button id="btnSaveMaintenance" type="button" class="btn-green">Save</button>
             </div>
           </div>
         </div>
@@ -902,62 +1087,69 @@
 
     <!-- TAB 7: QUARANTINE -->
     <section id="panel-quarantine" class="panel">
-      <div class="card">
-        <div class="card-header">
-          <div>
-            <h2>Quarantine Manager</h2>
-            <div class="muted">Inspect, restore, or permanently purge quarantined duplicates, clutter, and pruned leftovers.</div>
-          </div>
-          <button id="btnRefreshQuarantine" type="button">Refresh</button>
+      <div class="page-heading">
+        <h1>Quarantine Manager</h1>
+        <div class="toolbar">
+          <button id="btnRefreshQuarantine" type="button" class="btn-secondary">Refresh</button>
+          <button id="btnCleanQuarantineLog" type="button" class="btn-secondary" disabled title="Remove log records for items already in Windows Recycle Bin or no longer on disk">Clean Stale / Recycle Bin Log</button>
+          <button id="btnPurgeAllQuarantine" type="button" class="btn-danger" disabled>Purge All Quarantined Files</button>
         </div>
+      </div>
+      <div class="results-bar">
+        <span id="quarantineSummaryText">Inspect, restore, or permanently purge quarantined duplicates, clutter, and pruned leftovers.</span>
+      </div>
+      <div class="card">
         <div id="quarantineContainer"></div>
       </div>
     </section>
       </main>
+
+      <!-- Bottom-Right Floating Drive Storage Pie Charts (Radarr Companion Style) -->
+      <section id="drivePiesDock" class="drive-pies-dock" style="display:none;" aria-label="Drive storage overview">
+        <div class="drive-pies-title">
+          <span>Drive Storage</span>
+          <span style="font-size:10px; color:#777;">Used / Free</span>
+        </div>
+        <div id="drivePiesGrid" class="drive-pies-grid"></div>
+      </section>
     </div>
   </div>
 
   <!-- FULL-FRAME DRIVES & FOLDERS MODAL -->
-  <dialog id="dlgDrives" class="modal-full">
-    <div class="modal-head">
-      <h3>Library &amp; Download/Intake Drives Management</h3>
-      <button type="button" class="btn-sm" data-close-dialog="dlgDrives">Close</button>
+  <dialog id="dlgDrives" class="app-dialog modal-full" closedby="any" aria-labelledby="dlgDrivesTitle">
+    <div class="modal-header">
+      <h3 id="dlgDrivesTitle">Library &amp; Download / Intake Drives</h3>
+      <button type="button" class="btn-secondary btn-sm" data-close-dialog="dlgDrives">Close</button>
     </div>
-    <div class="modal-body">
-      <div id="missingPromptsArea"></div>
-      <div class="grid-2" style="flex:1; min-height:0;">
-        <div class="card" style="display:flex; flex-direction:column; overflow:auto; margin-bottom:0;">
-          <div class="card-header">
-            <h3>Established Library Folders</h3>
-            <button id="btnAddLibraryFolder" type="button" class="btn-sm btn-primary">+ Add Library Folder</button>
-          </div>
-          <ul id="libraryFoldersList" class="folder-list"></ul>
+    <div id="missingPromptsArea" style="margin-bottom:12px;"></div>
+    <div class="library-full-grid">
+      <section class="card" style="background:var(--bg);" aria-label="Established library folders">
+        <div class="card-header">
+          <h3>Established Library Folders <span class="badge badge-drive">Destinations</span></h3>
+          <button id="btnAddLibraryFolder" type="button" class="btn-sm btn-primary">+ Add Library Folder</button>
         </div>
-        <div class="card" style="display:flex; flex-direction:column; overflow:auto; margin-bottom:0;">
-          <div class="card-header">
-            <h3>Download / Intake Folders</h3>
-            <button id="btnAddIntakeFolder" type="button" class="btn-sm btn-accent">+ Add Intake Folder</button>
-          </div>
-          <ul id="intakeFoldersList" class="folder-list"></ul>
+        <ul id="libraryFoldersList" class="folder-list"></ul>
+      </section>
+      <section class="card" style="background:var(--bg);" aria-label="Download and intake folders">
+        <div class="card-header">
+          <h3>Download / Intake Folders <span class="badge badge-warn">Sources</span></h3>
+          <button id="btnAddIntakeFolder" type="button" class="btn-sm btn-accent">+ Add Intake Folder</button>
         </div>
-      </div>
-      <div id="drivePiesContainer" class="drive-pies"></div>
-    </div>
-    <div class="modal-foot">
-      <button type="button" data-close-dialog="dlgDrives">Done</button>
+        <ul id="intakeFoldersList" class="folder-list"></ul>
+      </section>
     </div>
   </dialog>
 
   <!-- JOB QUEUE & RETRY SCHEDULE MODAL -->
-  <dialog id="dlgJobs">
-    <div class="modal-head">
-      <h3>Job Queue &amp; Locked Episode Retry Schedule</h3>
-      <button type="button" class="btn-sm" data-close-dialog="dlgJobs">Close</button>
+  <dialog id="dlgJobs" class="app-dialog modal-lg" closedby="any" aria-labelledby="dlgJobsTitle">
+    <div class="modal-header">
+      <h3 id="dlgJobsTitle">Job Queue &amp; Locked Episode Retry Schedule</h3>
+      <button type="button" class="btn-secondary btn-sm" data-close-dialog="dlgJobs">Close</button>
     </div>
-    <div class="modal-body">
+    <div>
       <div class="toolbar" style="justify-content:space-between; margin-bottom:10px;">
         <div class="toolbar">
-          <button id="btnToggleJobSort" type="button" class="btn-sm">Newest First ↓</button>
+          <button id="btnToggleJobSort" type="button" class="btn-secondary btn-sm">Newest First ↓</button>
           <label class="checkbox-row">
             <input id="chkJobAutoClear" type="checkbox">
             <span>Auto-clear completed</span>
@@ -965,10 +1157,10 @@
         </div>
         <div class="toolbar">
           <button id="btnCancelAllJobs" type="button" class="btn-sm btn-danger">Cancel All Active</button>
-          <button id="btnClearCompletedJobs" type="button" class="btn-sm" title="Removes completed, failed, cancelled, and deferred jobs">Clear Finished</button>
+          <button id="btnClearCompletedJobs" type="button" class="btn-secondary btn-sm" title="Removes completed, failed, cancelled, and deferred jobs">Clear Finished</button>
         </div>
       </div>
-      <div class="toolbar" style="justify-content:space-between; margin-bottom:12px; padding:8px 10px; background:var(--panel-2); border:1px solid var(--border); border-radius:6px;">
+      <div class="toolbar" style="justify-content:space-between; margin-bottom:12px; padding:8px 10px; background:var(--panel-2); border:1px solid var(--border); border-radius:4px;">
         <div class="toolbar" style="gap:8px;">
           <label class="checkbox-row">
             <input id="chkHungAutoPurge" type="checkbox" checked>
@@ -984,22 +1176,19 @@
       </div>
       <div id="jobsListContainer"></div>
       <hr style="border-color:var(--border); margin:16px 0;">
-      <h4 style="margin:0 0 8px; color:var(--warn);">Locked / Seeding Episode Retry Schedule</h4>
+      <h4 style="margin:0 0 8px; color:var(--accent);">Locked / Seeding Episode Retry Schedule</h4>
       <div class="muted" style="margin-bottom:8px;">Background worker polls every 30s (checking due items every 60s) and executes moves automatically once locks and seeding clear.</div>
       <div id="retryQueueContainer"></div>
-    </div>
-    <div class="modal-foot">
-      <button type="button" data-close-dialog="dlgJobs">Close</button>
     </div>
   </dialog>
 
   <!-- SETTINGS MODAL -->
-  <dialog id="dlgSettings">
-    <div class="modal-head">
-      <h3>Settings</h3>
-      <button type="button" class="btn-sm" data-close-dialog="dlgSettings">Close</button>
+  <dialog id="dlgSettings" class="app-dialog" closedby="any" aria-labelledby="dlgSettingsTitle">
+    <div class="modal-header">
+      <h3 id="dlgSettingsTitle">Settings &mdash; Sonarr Integration, Transfer Engine &amp; Guards</h3>
+      <button type="button" class="btn-secondary btn-sm" data-close-dialog="dlgSettings">Close</button>
     </div>
-    <div class="modal-body">
+    <div>
       <div class="card">
         <div class="card-header"><h3>Sonarr v3/v4 API Connection</h3></div>
         <div class="grid-2">
@@ -1077,6 +1266,18 @@
           <input id="chkUseSonarrQualityProfiles" type="checkbox" checked>
           <span>Use Sonarr Quality Profiles &amp; Custom Formats for Duplicate Scoring</span>
         </label>
+        <div class="grid-2" style="margin-top:10px; padding-top:10px; border-top:1px solid var(--border);">
+          <div class="form-row" style="justify-content:center;">
+            <label class="checkbox-row">
+              <input id="chkAutoScanEnabled" type="checkbox" checked>
+              <span>Automatically scan online drives every X minutes</span>
+            </label>
+          </div>
+          <div class="form-row">
+            <label for="inpAutoScanIntervalMin">Auto-Scan Interval (minutes, default 5)</label>
+            <input id="inpAutoScanIntervalMin" type="number" min="1" max="1440" value="5">
+          </div>
+        </div>
       </div>
 
       <div class="card">
@@ -1095,10 +1296,26 @@
             <input id="inpCopySpeedLimitMbs" type="number" min="0" max="5000" value="0">
           </div>
         </div>
-        <label class="checkbox-row">
+        <label class="checkbox-row" style="margin-bottom:6px;">
           <input id="chkVerifyCopiedFiles" type="checkbox">
           <span>Verify copied files end-to-end before replacing source (hash check)</span>
         </label>
+        <label class="checkbox-row" style="margin-bottom:6px;">
+          <input id="postMoveAutoContigToggle" type="checkbox" checked>
+          <span>Post-move fragmentation check &amp; auto-Contig on spinning HDDs (video files &ge; 500 MiB)</span>
+        </label>
+        <label class="checkbox-row" style="margin-bottom:6px;">
+          <input id="waitForPeerDiskOpsToggle" type="checkbox" checked>
+          <span>Yield heavy disk I/O when Radarr Companion is busy on the same drive</span>
+        </label>
+        <label class="checkbox-row" style="margin-bottom:10px;">
+          <input id="autoRunLibraryMaintenanceToggle" type="checkbox">
+          <span>Auto-run Full Library Maintenance after every disk scan (consolidates redundant seasons, repairs mangled/wrong-season files, reconciles duplicate series folders &amp; prunes empty folders; leaves unknown shows for Import)</span>
+        </label>
+        <div class="form-row">
+          <label for="inpQuarantineRetentionDays">Quarantine Auto-Purge Retention (days, 0 = Disabled / keep forever)</label>
+          <input id="inpQuarantineRetentionDays" type="number" min="0" max="3650" value="0">
+        </div>
       </div>
 
       <div class="card">
@@ -1108,46 +1325,116 @@
         <span id="updateCheckResult" class="muted" style="margin-left:10px;"></span>
       </div>
     </div>
-    <div class="modal-foot">
-      <button type="button" data-close-dialog="dlgSettings">Cancel</button>
-      <button id="btnSaveSettings" type="button" class="btn-accent">Save Settings</button>
+    <div class="modal-footer-bar">
+      <button type="button" class="btn-secondary" data-close-dialog="dlgSettings">Cancel</button>
+      <button id="btnSaveSettings" type="button" class="btn-green">Save Settings</button>
     </div>
   </dialog>
 
   <!-- IN-APP NON-BLOCKING FOLDER BROWSER MODAL -->
-  <dialog id="dlgBrowser">
-    <div class="modal-head">
-      <h3>Select Folder</h3>
-      <button type="button" class="btn-sm" data-close-dialog="dlgBrowser">Close</button>
+  <dialog id="dlgBrowser" class="app-dialog" closedby="any" aria-labelledby="dlgBrowserTitle">
+    <div class="modal-header">
+      <h3 id="dlgBrowserTitle">Select Folder</h3>
+      <button type="button" class="btn-secondary btn-sm" data-close-dialog="dlgBrowser">Close</button>
     </div>
-    <div class="modal-body">
+    <div>
       <div class="input-group" style="margin-bottom:10px;">
-        <button id="btnBrowseUp" type="button" class="btn-sm">↑ Up</button>
+        <button id="btnBrowseUp" type="button" class="btn-secondary btn-sm">↑ Up</button>
         <input id="inpBrowsePath" type="text" readonly>
-        <button id="btnBrowseMkdir" type="button" class="btn-sm">+ New Folder</button>
+        <button id="btnBrowseMkdir" type="button" class="btn-accent btn-sm">+ New Folder</button>
       </div>
       <div id="browserEntriesContainer" style="max-height:360px; overflow-y:auto;"></div>
     </div>
-    <div class="modal-foot">
-      <button type="button" data-close-dialog="dlgBrowser">Cancel</button>
-      <button id="btnBrowserSelect" type="button" class="btn-accent">Select This Folder</button>
+    <div class="modal-footer-bar">
+      <button type="button" class="btn-secondary" data-close-dialog="dlgBrowser">Cancel</button>
+      <button id="btnBrowserSelect" type="button" class="btn-green">Select This Folder</button>
+    </div>
+  </dialog>
+
+  <!-- IMPORT SERIES PREVIEW MODAL (UNIMPORTED ROOT & UNMATCHED INTAKE) -->
+  <dialog id="dlgImportSeries" class="app-dialog modal-lg" closedby="any" aria-labelledby="dlgImportSeriesTitle">
+    <div class="modal-header">
+      <h3 id="dlgImportSeriesTitle">Import Series into Sonarr</h3>
+      <button type="button" class="btn-secondary btn-sm" data-close-dialog="dlgImportSeries">Close</button>
+    </div>
+    <div>
+      <div id="importSeriesSourceInfo" class="muted mono" style="margin-bottom:10px;"></div>
+      <div class="input-group" style="margin-bottom:10px;">
+        <input id="inpImportSeriesQuery" type="text" placeholder="Search TVDB title...">
+        <button id="btnImportSeriesLookup" type="button" class="btn-primary">Search TVDB</button>
+      </div>
+      <div id="importSeriesCandidatesContainer" style="max-height:220px; overflow-y:auto; margin-bottom:12px;"></div>
+      <div class="grid-2">
+        <div class="form-row">
+          <label for="selImportQualityProfile">Quality Profile</label>
+          <select id="selImportQualityProfile"></select>
+        </div>
+        <div class="form-row">
+          <label for="selImportMonitorMode">Monitor Episodes</label>
+          <select id="selImportMonitorMode">
+            <option value="all">All Episodes</option>
+            <option value="future">Future Episodes</option>
+            <option value="missing">Missing Episodes</option>
+            <option value="existing">Existing Episodes</option>
+            <option value="firstSeason">First Season</option>
+            <option value="lastSeason">Last Season</option>
+            <option value="none">None (Unmonitored)</option>
+          </select>
+        </div>
+        <div class="form-row">
+          <label for="selImportSeriesType">Series Type</label>
+          <select id="selImportSeriesType">
+            <option value="standard">Standard</option>
+            <option value="daily">Daily</option>
+            <option value="anime">Anime</option>
+          </select>
+        </div>
+        <div id="rowImportRootFolder" class="form-row">
+          <label for="selImportRootFolder">Target Library Root Folder</label>
+          <select id="selImportRootFolder"></select>
+        </div>
+      </div>
+      <label class="checkbox-row" style="margin-top:8px;">
+        <input id="chkImportRenameFolder" type="checkbox" checked>
+        <span id="lblImportRenamePreview">Rename folder to Sonarr's series folder format</span>
+      </label>
+    </div>
+    <div class="modal-footer-bar">
+      <button type="button" class="btn-secondary" data-close-dialog="dlgImportSeries">Cancel</button>
+      <button id="btnConfirmImportSeries" type="button" class="btn-green">Import into Sonarr</button>
+    </div>
+  </dialog>
+
+  <!-- OPT-IN GITHUB UPDATE CHECK DIALOG (RADARR STYLE) -->
+  <dialog id="dlgUpdateCheck" class="app-dialog modal-sm" closedby="any" aria-labelledby="dlgUpdateCheckTitle">
+    <div class="modal-header">
+      <h3 id="dlgUpdateCheckTitle">Check for Updates on GitHub</h3>
+      <button type="button" class="btn-secondary btn-sm" data-close-dialog="dlgUpdateCheck">Close</button>
+    </div>
+    <p style="font-size:13px; color:var(--muted); margin:0 0 12px 0;">
+      Sonarr Companion stays <strong>100% offline by default</strong> and never phones home automatically.
+      Confirm below to make a single read-only check against GitHub Releases (no personal data is sent).
+    </p>
+    <div id="updateCheckModalResult" class="naming-box">
+      Current Version: <strong id="updateCheckModalVersion">v1.2.0</strong> &mdash; Ready to check.
+    </div>
+    <div class="modal-footer-bar">
+      <button type="button" class="btn-secondary" data-close-dialog="dlgUpdateCheck">Cancel</button>
+      <button type="button" class="btn-green" id="btnConfirmCheckUpdate">Check GitHub Now</button>
     </div>
   </dialog>
 
   <!-- ABOUT / PRIVACY MODAL -->
-  <dialog id="dlgAbout">
-    <div class="modal-head">
-      <h3>About Sonarr Companion &amp; Privacy Notice</h3>
-      <button type="button" class="btn-sm" data-close-dialog="dlgAbout">Close</button>
+  <dialog id="dlgAbout" class="app-dialog modal-sm" closedby="any" aria-labelledby="dlgAboutTitle">
+    <div class="modal-header">
+      <h3 id="dlgAboutTitle">About &amp; Privacy</h3>
+      <button type="button" class="btn-secondary btn-sm" data-close-dialog="dlgAbout">Close</button>
     </div>
-    <div class="modal-body">
-      <p><strong>100% Local-First Execution:</strong> Sonarr Companion runs exclusively on your local machine (<code>127.0.0.1:8086</code>) with zero background telemetry, zero analytics, and zero external CDNs. It never opens or modifies Sonarr's own SQLite database — all communication uses Sonarr's official REST API (<code>/api/v3/*</code>).</p>
-      <p><strong>Secret Protection:</strong> Your Sonarr API key and torrent client password are encrypted at rest inside <code>sonarr_companion.db</code> using 64-bit Windows DPAPI (<code>CryptProtectData</code>), bound strictly to your current Windows user account.</p>
-      <p><strong>AI Assistance Notice:</strong> This application was developed by Jaco Smit with the assistance of Artificial Intelligence (Google Gemini).</p>
-      <p><strong>Support Development:</strong> If you find Sonarr Companion useful, you can support the author on <a href="https://ko-fi.com/mrdiealotza" target="_blank" rel="noopener noreferrer">Ko-fi (ko-fi.com/mrdiealotza)</a>.</p>
-    </div>
-    <div class="modal-foot">
-      <button type="button" data-close-dialog="dlgAbout">Close</button>
+    <div>
+      <p style="font-size:14px;"><strong>Privacy &amp; Exposure Minimisation:</strong> Sonarr Companion runs 100% locally on your machine (<code>127.0.0.1:8086</code>) with zero external CDNs, zero background telemetry, and zero external data uploads. It never opens or modifies Sonarr's own SQLite database &mdash; all communication uses Sonarr's official REST API (<code>/api/v3/*</code>).</p>
+      <p style="font-size:14px;"><strong>Secret Protection:</strong> Your Sonarr API key and torrent client password are encrypted at rest inside <code>sonarr_companion.db</code> using 64-bit Windows DPAPI (<code>CryptProtectData</code>), bound strictly to your current Windows user account.</p>
+      <p style="font-size:14px;"><strong>AI Assistance Notice:</strong> This application was written and developed with the assistance of Artificial Intelligence (Google Gemini).</p>
+      <p style="font-size:14px;"><strong>Support:</strong> If you find this tool helpful, you can support the author via <a href="https://ko-fi.com/mrdiealotza" target="_blank" rel="noopener noreferrer">Donate</a>.</p>
     </div>
   </dialog>
 
@@ -1158,11 +1445,14 @@
 
     const state = {
       config: {},
-      scan: { duplicates: [], stranded: [], empty_folders: [], stats: {} },
+      scan: { duplicates: [], stranded: [], unimported_series: [], empty_folders: [], stale_season_folders: [], malformed_episodes: [], stats: {} },
+      importModal: { unimportedId: "", strandedId: "", folderName: "", folderPath: "", rootFolder: "", candidates: [], selectedTvdbId: null },
       drives: { library_folders: [], intake_folders: [], missing_prompts: [], missing_ignored: [], drives: [] },
       groups: { custom_groups: [], tag_groups: [], network_groups: [], genre_groups: [], series: [], root_folders: [] },
       routing: { rules: [], proposals: [] },
+      quarantine: { items: [], total_bytes: 0, disk_count: 0, stale_log_count: 0 },
       jobs: { jobs: [], retry_queue: [], sort_order: "newest", auto_clear: false, active_count: 0 },
+      lastScanSeq: -1,
       browser: { currentPath: "", parentPath: "", onSelect: null },
       importTimers: new Map()
     };
@@ -1229,13 +1519,30 @@
         const h = await api("/api/health");
         if (checkServerInstanceReload(h.server_instance_id)) return;
         $("versionBadge").textContent = h.version;
+        if ($("updateCheckModalVersion")) $("updateCheckModalVersion").textContent = h.version;
+        if ($("capBadge")) {
+          $("capBadge").textContent = h.has_pymediainfo ? "MediaInfo Inspection: ON" : "MediaInfo Fallback Mode";
+          $("capBadge").className = "badge " + (h.has_pymediainfo ? "badge-drive" : "badge-warn");
+        }
+        if ($("copyEngineBadge")) {
+          $("copyEngineBadge").textContent = h.has_rf_copy ? "Fast Copy: Rust Sidecar" : "Fast Copy: Win32 Native";
+          $("copyEngineBadge").className = "badge badge-drive";
+        }
         $("sonarrStatusBadge").textContent = h.sonarr_synced_at
-          ? `Sonarr: ${h.sonarr_series_count} series`
-          : "Sonarr: Not synced";
-        $("sonarrStatusBadge").className = "pill " + (h.sonarr_synced_at ? "ok" : "warn");
-        $("adminBadge").textContent = h.is_admin ? "Administrator" : "Standard User";
-        $("adminBadge").className = "pill " + (h.is_admin ? "ok" : "warn");
+          ? `Sonarr: ${h.sonarr_series_count} Series`
+          : "Sonarr: Not Synced";
+        $("sonarrStatusBadge").className = "badge " + (h.sonarr_synced_at ? "badge-online" : "badge-warn");
+        $("adminBadge").textContent = h.is_admin ? "Admin: Active" : "Standard User";
+        $("adminBadge").className = "badge " + (h.is_admin ? "badge-online" : "badge-warn");
       } catch (_) {}
+    }
+
+    function updateAutoScanBadge(enabled, mins) {
+      const b = $("autoScanBadge");
+      if (!b) return;
+      const iv = Math.max(1, Math.min(1440, parseInt(mins, 10) || 5));
+      b.className = enabled ? "badge badge-online" : "badge badge-warn";
+      b.textContent = enabled ? `Auto-Scan: ${iv}m` : "Auto-Scan: OFF";
     }
 
     async function refreshJobs() {
@@ -1243,7 +1550,8 @@
         const data = await api("/api/jobs");
         if (checkServerInstanceReload(data.server_instance_id)) return;
         state.jobs = data;
-        $("jobCountBadge").textContent = String(data.active_count + (data.retry_queue ? data.retry_queue.length : 0));
+        const totalBadgeCount = data.active_count + (data.retry_queue ? data.retry_queue.length : 0);
+        $("jobCountBadge").textContent = String(totalBadgeCount);
         $("btnToggleJobSort").textContent = data.sort_order === "oldest" ? "Oldest First ↑" : "Newest First ↓";
         $("chkJobAutoClear").checked = Boolean(data.auto_clear);
         if (document.activeElement !== $("inpHungPurgeValue")) {
@@ -1256,16 +1564,51 @@
 
         const running = (data.jobs || []).find((j) => j.status === "running" || j.status === "queued");
         const banner = $("progressBanner");
+        const jobBadge = $("jobStatusBadge");
         if (running) {
-          banner.classList.add("active");
-          $("progressLabel").textContent = running.label;
-          $("progressMessage").textContent = " — " + (running.message || "");
-          $("progressFill").style.width = Math.round(running.progress || 0) + "%";
-          $("progressPct").textContent = Math.round(running.progress || 0) + "%";
+          const pct = Math.max(0, Math.min(100, Math.round(running.progress || 0)));
+          banner.classList.add("is-active");
+          $("progressLabel").textContent = `${running.label}:`;
+          $("progressMessage").textContent = running.message || "Working...";
+          $("progressBar").value = pct;
+          $("progressPct").textContent = pct + "%";
           $("btnCancelActiveJob").dataset.jobId = running.id;
+          $("btnCancelActiveJob").style.display = "inline-flex";
+          if (jobBadge) {
+            jobBadge.className = "badge-btn badge-warn";
+            jobBadge.textContent = `Active: ${data.active_count || 1} Job(s)`;
+          }
         } else {
-          banner.classList.remove("active");
+          banner.classList.remove("is-active");
+          $("progressLabel").textContent = "Current Status:";
+          $("progressMessage").textContent = "Idle — ready.";
+          $("progressBar").value = 0;
+          $("progressPct").textContent = "0%";
           delete $("btnCancelActiveJob").dataset.jobId;
+          $("btnCancelActiveJob").style.display = "none";
+          if (jobBadge) {
+            jobBadge.className = "badge-btn badge-drive";
+            jobBadge.textContent = totalBadgeCount > 0 ? `Retry Queue: ${totalBadgeCount}` : "Activity: Idle";
+          }
+        }
+        const ps = data.peer_status;
+        const pBadge = $("peerDiskStatusBadge");
+        if (ps && ps.peer_busy) {
+          const opName = ps.operation || "disk op";
+          const drvTxt = (ps.drives && ps.drives.length) ? ` [${ps.drives.join(", ")}]` : "";
+          const pctTxt = ps.progress ? ` ${Math.round(ps.progress)}%` : "";
+          pBadge.textContent = `${ps.peer_name || "Radarr Companion"} Busy: ${opName}${drvTxt}${pctTxt}`;
+          pBadge.title = ps.detail || `${ps.peer_name || "Radarr Companion"} is performing ${opName}`;
+          pBadge.style.display = "inline-flex";
+        } else {
+          pBadge.style.display = "none";
+        }
+        if (typeof data.auto_scan_enabled === "boolean") {
+          updateAutoScanBadge(data.auto_scan_enabled, data.auto_scan_interval_minutes || 5);
+        }
+        if (typeof data.scan_seq === "number" && data.scan_seq !== state.lastScanSeq) {
+          state.lastScanSeq = data.scan_seq;
+          refreshScanResults();
         }
         if ($("dlgJobs").open) renderJobsModal();
       } catch (_) {}
@@ -1275,10 +1618,21 @@
     async function refreshScanResults() {
       try {
         state.scan = await api("/api/scan/results");
+        if (typeof state.scan.scan_seq === "number") {
+          state.lastScanSeq = state.scan.scan_seq;
+        }
         $("tabDupCount").textContent = String((state.scan.duplicates || []).length);
-        $("tabIntakeCount").textContent = String((state.scan.stranded || []).length);
-        $("tabEmptyCount").textContent = String((state.scan.empty_folders || []).length + (state.scan.stale_season_folders || []).length);
+        $("tabIntakeCount").textContent = String((state.scan.stranded || []).length + (state.scan.unimported_series || []).length);
+        $("tabEmptyCount").textContent = String((state.scan.empty_folders || []).length + (state.scan.stale_season_folders || []).length + (state.scan.malformed_episodes || []).length);
+        const sumEl = $("scanResultsSummary");
+        if (sumEl && state.scan.last_scan_at) {
+          const st = state.scan.stats || {};
+          const dt = new Date(state.scan.last_scan_at);
+          const timeLbl = Number.isNaN(dt.getTime()) ? state.scan.last_scan_at : dt.toLocaleTimeString();
+          sumEl.innerHTML = `Scanned <strong>${st.video_files_scanned || 0}</strong> video(s) &bull; <strong>${st.duplicate_groups || 0}</strong> duplicate group(s) &bull; <strong>${st.stranded_items || 0}</strong> stranded &bull; <strong>${st.empty_folders || 0}</strong> empty/stale folder(s) &bull; <span class="badge badge-drive">Last Scan ${esc(timeLbl)}</span>`;
+        }
         renderDuplicates();
+        renderUnimportedSeries();
         renderIntake();
         renderEmptyFolders();
       } catch (e) {
@@ -1405,11 +1759,50 @@
       }).join("");
     }
 
-    function renderIntake() {
-      const list = state.scan.stranded || [];
-      const el = $("intakeContainer");
+    function renderUnimportedSeries() {
+      const list = state.scan.unimported_series || [];
+      const el = $("unimportedSeriesContainer");
       if (!list.length) {
+        el.innerHTML = '<div class="empty-state">All series folders inside your configured library root folders are imported into Sonarr.</div>';
+        return;
+      }
+      let html = '<table><thead><tr><th>Folder in Root</th><th>Videos &amp; Duplicate Check</th><th>Status</th><th>Action</th></tr></thead><tbody>';
+      for (const u of list) {
+        const isDup = u.status === "duplicate_series_folder";
+        const badgeCls = isDup ? "warn" : "info";
+        const matchInfo = isDup && u.matched_series_path
+          ? `<div class="muted mono">Tracked in Sonarr: ${esc(u.matched_series_title)} (${esc(u.matched_series_path)})</div>`
+          : "";
+        const dupSummary = `${u.video_count} video(s) • ${fmtBytes(u.total_bytes)}`
+          + (u.duplicate_count > 0 ? ` • <strong>${u.duplicate_count} duplicate(s)</strong>` : "")
+          + (u.unique_count > 0 ? ` • ${u.unique_count} unique` : "");
+        const actionBtn = isDup
+          ? `<button type="button" class="btn-sm btn-warn" data-reconcile-unimported="${esc(u.id)}">Reconcile &amp; Prune</button>`
+          : `<button type="button" class="btn-sm btn-primary" data-import-unimported="${esc(u.id)}">Import into Sonarr</button>`;
+        html += `<tr>
+          <td><strong>${esc(u.folder_name)}</strong><div class="muted mono">${esc(u.path)}</div>${matchInfo}</td>
+          <td class="muted">${dupSummary}</td>
+          <td><span class="pill ${badgeCls}">${esc(u.badge)}</span></td>
+          <td>${actionBtn}</td>
+        </tr>`;
+      }
+      html += "</tbody></table>";
+      el.innerHTML = html;
+    }
+
+    function renderIntake() {
+      const allList = state.scan.stranded || [];
+      const el = $("intakeContainer");
+      if (!allList.length) {
         el.innerHTML = '<div class="empty-state">No stranded intake episodes or season packs detected.</div>';
+        return;
+      }
+      const q = ($("globalSearchInput") ? $("globalSearchInput").value : "").trim().toLowerCase();
+      const list = q
+        ? allList.filter((s) => [s.title, s.episode_summary, s.dest_series_dir || "", s.source_dir || ""].join(" ").toLowerCase().includes(q))
+        : allList;
+      if (!list.length) {
+        el.innerHTML = `<div class="empty-state">No stranded intake items match "<strong>${esc(q)}</strong>".</div>`;
         return;
       }
       let html = '<table><thead><tr><th>Series / Pack</th><th>Type</th><th>Destination</th><th>Status</th><th>Action</th></tr></thead><tbody>';
@@ -1419,13 +1812,30 @@
         if (s.any_locked) badges.push('<span class="pill danger">LOCKED</span>');
         if (!badges.length) badges.push('<span class="pill ok">READY</span>');
         const kindBadge = s.kind === "season_pack" ? '<span class="pill info">SEASON PACK</span>' : '<span class="pill">EPISODE</span>';
-        const destTxt = s.dest_series_dir ? esc(s.dest_series_dir) : '<span class="pill danger">Configure Default Staging Folder</span>';
+        let destCell = "";
+        let actionCell = "";
+        if (s.route_mode === "sonarr_series") {
+          destCell = `<div class="mono">${esc(s.dest_series_dir)}</div><span class="pill ok">SONARR MATCH</span>`;
+          actionCell = `<button type="button" class="btn-sm btn-success" data-route-intake="${esc(s.id)}">Route</button>`;
+        } else {
+          const roots = s.available_roots || [];
+          if (roots.length) {
+            const optsHtml = roots.map((r) => `<option value="${esc(r)}">${esc(r)}</option>`).join("");
+            destCell = `<select class="intake-root-select" data-intake-dest-for="${esc(s.id)}" style="max-width:300px;">${optsHtml}</select><div class="muted">Not matched in Sonarr — pick a root or Import &amp; Route</div>`;
+          } else {
+            destCell = '<span class="pill danger">Configure a Library Root or Staging Folder</span>';
+          }
+          actionCell = `<div class="toolbar" style="gap:6px;">
+            <button type="button" class="btn-sm btn-primary" data-import-stranded="${esc(s.id)}">Import &amp; Route</button>
+            <button type="button" class="btn-sm btn-success" data-route-intake="${esc(s.id)}" ${roots.length ? "" : "disabled"}>Route to Folder</button>
+          </div>`;
+        }
         html += `<tr>
           <td><strong>${esc(s.title)}</strong><div class="muted">${esc(s.episode_summary)} • ${fmtBytes(s.total_bytes)}</div></td>
           <td>${kindBadge}</td>
-          <td class="mono">${destTxt}</td>
+          <td>${destCell}</td>
           <td>${badges.join(" ")}</td>
-          <td><button type="button" class="btn-sm btn-success" data-route-intake="${esc(s.id)}" ${s.dest_series_dir ? "" : "disabled"}>Route</button></td>
+          <td>${actionCell}</td>
         </tr>`;
       }
       html += "</tbody></table>";
@@ -1435,10 +1845,11 @@
     function renderEmptyFolders() {
       const list = state.scan.empty_folders || [];
       const staleWithVid = state.scan.stale_season_folders || [];
+      const malformed = state.scan.malformed_episodes || [];
       const el = $("emptyFoldersContainer");
       let html = "";
-      if (!list.length && !staleWithVid.length) {
-        el.innerHTML = '<div class="empty-state">No empty, no-video, or stale/mismatched season folders found.</div>';
+      if (!list.length && !staleWithVid.length && !malformed.length) {
+        el.innerHTML = '<div class="empty-state">No empty, no-video, redundant season, or mangled/misplaced episode issues found.</div>';
         return;
       }
       if (list.length) {
@@ -1460,23 +1871,19 @@
       }
       if (staleWithVid.length) {
         html += '<div class="card" style="margin-top:14px; border-color:var(--warn);">';
-        html += '<div class="card-header"><h3>Stale / Differently Named Season Folders (Contains Video)</h3></div>';
-        html += '<div class="muted" style="margin-bottom:8px;">Checked contents against Sonarr\'s real season folders. Missing episodes can be moved &amp; renamed automatically before pruning.</div>';
-        html += '<table><thead><tr><th>Series / Folder</th><th>Missing Episodes to Rescue</th><th>Expected by Sonarr</th><th>Action</th></tr></thead><tbody>';
+        html += '<div class="card-header"><h3>Redundant / Non-Standard Season Folders (e.g. S01 vs Season 01)</h3>';
+        html += `<button type="button" class="btn-sm btn-success" data-consolidate-all-stale="1">Consolidate &amp; Prune All (${staleWithVid.length})</button></div>`;
+        html += '<div class="muted" style="margin-bottom:8px;">Matches episodes against Sonarr\'s canonical season folder structure. Missing episodes are moved &amp; renamed; duplicate episodes keep the best quality candidate and quarantine the inferior fallout before pruning the redundant folder.</div>';
+        html += '<table><thead><tr><th>Series / Folder</th><th>Episodes to Move / Deduplicate</th><th>Expected by Sonarr</th><th>Action</th></tr></thead><tbody>';
         for (const s of staleWithVid) {
           const missList = (s.missing_episodes || []).map((ep) =>
             `<div class="mono"><span class="pill info">${esc(ep.episode_key)}</span> ${esc(ep.filename)} → <strong>${esc(ep.target_season)}\\${esc(ep.target_path.split("\\").pop())}</strong></div>`
           ).join("");
           const dupNote = s.duplicate_count > 0
-            ? `<div class="muted" style="margin-top:4px;">${s.duplicate_count} duplicate video(s) already exist in real season folders (resolve via Duplicates tab).</div>`
+            ? `<div class="muted" style="margin-top:4px;"><span class="pill warn">${s.duplicate_count} duplicate(s)</span> Will compare quality against canonical season folder, keep best, quarantine inferior &amp; prune.</div>`
             : "";
-          const summaryHtml = missList || '<span class="muted">All videos already exist in real season folders (duplicates only).</span>';
-          let actionBtn = '<span class="pill warn">Resolve Duplicates First</span>';
-          if (s.missing_count > 0 && s.duplicate_count === 0) {
-            actionBtn = `<button type="button" class="btn-sm btn-success" data-rescue-stale="${esc(s.id)}" data-prune-after="1">Move &amp; Prune (${s.missing_count})</button>`;
-          } else if (s.missing_count > 0) {
-            actionBtn = `<button type="button" class="btn-sm btn-primary" data-rescue-stale="${esc(s.id)}" data-prune-after="0">Move Missing (${s.missing_count})</button>`;
-          }
+          const summaryHtml = missList || '<span class="muted">All videos duplicate existing canonical season episodes (best candidate will be kept, inferior quarantined).</span>';
+          const actionBtn = `<button type="button" class="btn-sm btn-success" data-rescue-stale="${esc(s.id)}" data-prune-after="1" data-resolve-dups="1">Consolidate &amp; Prune (${s.video_count})</button>`;
           html += `<tr>
             <td><strong>${esc(s.name)}</strong><div class="muted mono">${esc(s.path)}</div><span class="pill warn">${esc(s.badge)}</span></td>
             <td>${summaryHtml}${dupNote}</td>
@@ -1486,25 +1893,225 @@
         }
         html += "</tbody></table></div>";
       }
+      if (malformed.length) {
+        html += '<div class="card" style="margin-top:14px; border-color:var(--danger);">';
+        html += '<div class="card-header"><h3>Mangled Filenames &amp; Wrong-Season Episodes</h3>';
+        html += `<button type="button" class="btn-sm btn-success" data-repair-all-episodes="1">Repair All (${malformed.length})</button></div>`;
+        html += '<div class="muted" style="margin-bottom:8px;">Detects legacy bloated "- F..." filenames and episodes placed inside the wrong Season folder. Moves/renames cleanly into Sonarr\'s canonical folder (comparing duplicates if one already exists).</div>';
+        html += '<table><thead><tr><th>Series / Current File</th><th>Issue</th><th>Target Path</th><th>Action</th></tr></thead><tbody>';
+        for (const m of malformed) {
+          html += `<tr>
+            <td><strong>${esc(m.series_title)}</strong> <span class="pill info">${esc(m.episode_key)}</span><div class="muted mono">${esc(m.current_folder)}\\${esc(m.filename)}</div></td>
+            <td><span class="pill danger">${esc(m.reason)}</span></td>
+            <td class="mono">${esc(m.target_season)}\\${esc(m.target_path.split("\\").pop())}</td>
+            <td><button type="button" class="btn-sm btn-success" data-repair-episode="${esc(m.id)}">Repair</button></td>
+          </tr>`;
+        }
+        html += "</tbody></table></div>";
+      }
       el.innerHTML = html;
     }
 
-    // ---- Drives & Folders Modal ----
-    function buildPieSvg(usedPct) {
-      const r = 18;
-      const c = 2 * Math.PI * r;
-      const dash = (Math.min(100, Math.max(0, usedPct)) / 100) * c;
-      const color = usedPct > 90 ? "#f05050" : usedPct > 75 ? "#f0ad4e" : "#35c5f4";
-      return `<svg width="44" height="44" viewBox="0 0 44 44" aria-hidden="true">
-        <circle cx="22" cy="22" r="${r}" fill="none" stroke="#1b1b1b" stroke-width="6"></circle>
-        <circle cx="22" cy="22" r="${r}" fill="none" stroke="${color}" stroke-width="6"
-          stroke-dasharray="${dash.toFixed(1)} ${c.toFixed(1)}" transform="rotate(-90 22 22)"></circle>
-      </svg>`;
+    // ---- Import Series Preview Modal ----
+    function updateImportRenamePreview() {
+      const cand = (state.importModal.candidates || []).find((c) => c.tvdbId === state.importModal.selectedTvdbId);
+      const lbl = $("lblImportRenamePreview");
+      if (state.importModal.strandedId) {
+        lbl.textContent = cand
+          ? `Create Sonarr series folder: ${cand.suggestedFolderName}`
+          : "Create Sonarr series folder using Sonarr's series folder format";
+      } else {
+        lbl.textContent = cand
+          ? `Rename folder to Sonarr format: ${cand.suggestedFolderName}`
+          : "Rename folder to Sonarr's series folder format";
+      }
+    }
+
+    function renderImportSeriesCandidates() {
+      const container = $("importSeriesCandidatesContainer");
+      const cands = state.importModal.candidates || [];
+      if (!cands.length) {
+        container.innerHTML = '<div class="empty-state">No TVDB matches found. Try editing the search query above.</div>';
+        updateImportRenamePreview();
+        return;
+      }
+      let html = "";
+      for (const c of cands) {
+        const selected = c.tvdbId === state.importModal.selectedTvdbId;
+        const borderStyle = selected ? "border-color:var(--accent); background:rgba(53,197,244,0.10);" : "";
+        const existsBadge = c.existingId ? `<span class="pill warn">Already in Sonarr (#${c.existingId})</span>` : "";
+        const metaParts = [c.year ? String(c.year) : "", c.network || "", c.seasonCount ? `${c.seasonCount} season(s)` : "", c.status || ""].filter(Boolean).join(" • ");
+        html += `<div class="card" data-select-tvdb="${esc(String(c.tvdbId))}" style="padding:10px; margin-bottom:8px; cursor:pointer; ${borderStyle}">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+            <div><strong>${esc(c.title)}</strong> <span class="muted">${esc(metaParts)}</span></div>
+            <div style="display:flex; gap:6px; align-items:center;">${existsBadge}${selected ? '<span class="pill ok">SELECTED</span>' : '<span class="pill">Select</span>'}</div>
+          </div>
+          ${c.overview ? `<div class="muted" style="margin-top:4px; font-size:12px;">${esc(c.overview)}</div>` : ""}
+        </div>`;
+      }
+      container.innerHTML = html;
+      updateImportRenamePreview();
+    }
+
+    async function runImportSeriesLookup() {
+      const q = $("inpImportSeriesQuery").value.trim();
+      if (!q) { toast("Enter a series title to search TVDB.", "warn"); return; }
+      $("importSeriesCandidatesContainer").innerHTML = '<div class="muted">Searching Sonarr TVDB lookup...</div>';
+      try {
+        const r = await api("/api/unimported_series/lookup", "POST", { query: q, folder_path: state.importModal.folderPath });
+        state.importModal.candidates = r.candidates || [];
+        state.importModal.selectedTvdbId = state.importModal.candidates.length ? state.importModal.candidates[0].tvdbId : null;
+        if (state.importModal.candidates.length && state.importModal.candidates[0].seriesType) {
+          $("selImportSeriesType").value = state.importModal.candidates[0].seriesType;
+        }
+        const qps = r.quality_profiles || [];
+        $("selImportQualityProfile").innerHTML = qps.length
+          ? qps.map((p) => `<option value="${esc(String(p.id))}">${esc(p.name)}</option>`).join("")
+          : '<option value="1">Default Quality Profile</option>';
+        const roots = r.root_folders || [];
+        $("selImportRootFolder").innerHTML = roots.length
+          ? roots.map((rf) => `<option value="${esc(rf)}">${esc(rf)}</option>`).join("")
+          : '<option value="">No Library Root Folders configured</option>';
+        if (state.importModal.rootFolder && roots.includes(state.importModal.rootFolder)) {
+          $("selImportRootFolder").value = state.importModal.rootFolder;
+        }
+        renderImportSeriesCandidates();
+      } catch (err) {
+        $("importSeriesCandidatesContainer").innerHTML = `<div class="pill danger">${esc(err.message)}</div>`;
+      }
+    }
+
+    function openImportSeriesModal(opts) {
+      state.importModal = {
+        unimportedId: opts.unimportedId || "",
+        strandedId: opts.strandedId || "",
+        folderName: opts.folderName || "",
+        folderPath: opts.folderPath || "",
+        rootFolder: opts.rootFolder || "",
+        candidates: [],
+        selectedTvdbId: null
+      };
+      $("inpImportSeriesQuery").value = opts.cleanTitle || opts.folderName || "";
+      $("importSeriesSourceInfo").textContent = opts.strandedId
+        ? `Stranded Intake: ${opts.folderPath} (will import into Sonarr and queue routing)`
+        : `Folder on disk: ${opts.folderPath}`;
+      $("rowImportRootFolder").style.display = opts.strandedId ? "" : "none";
+      $("chkImportRenameFolder").checked = true;
+      $("chkImportRenameFolder").disabled = Boolean(opts.strandedId);
+      $("btnConfirmImportSeries").textContent = opts.strandedId ? "Import & Route to Sonarr" : "Import into Sonarr";
+      $("dlgImportSeries").showModal();
+      runImportSeriesLookup();
+    }
+
+    async function runFullLibraryMaintenance() {
+      try {
+        await api("/api/maintenance/run_full_library", "POST", {});
+        toast("Full Library Maintenance sweep queued.", "ok");
+        refreshJobs();
+      } catch (err) {
+        toast(err.message, "err");
+      }
+    }
+
+    // ---- Drives & Floating Bottom-Right Drive Storage Dock (Radarr Companion Style) ----
+    function renderDrivePiesDock(d) {
+      if (!d) return;
+      const libList = d.library_folders || [];
+      const inList = d.intake_folders || [];
+      if ($("folderCountBadge")) {
+        $("folderCountBadge").textContent = String(libList.length + inList.length);
+      }
+
+      const offlineFolders = [...libList, ...inList].filter((f) => !f.drive_online);
+      const offBadge = $("offlineDrivesBadge");
+      if (offBadge) {
+        if (offlineFolders.length) {
+          const uniq = [...new Set(offlineFolders.map((f) => getDriveTag(f.path)))];
+          offBadge.style.display = "inline-flex";
+          offBadge.textContent = `Offline Drive(s): ${uniq.join(", ")} (${offlineFolders.length})`;
+          offBadge.title = offlineFolders.map((f) => f.path).join("\n");
+        } else {
+          offBadge.style.display = "none";
+        }
+      }
+
+      const missingPrompts = d.missing_prompts || [];
+      const missBadge = $("missingFoldersBadge");
+      if (missBadge) {
+        if (missingPrompts.length) {
+          missBadge.style.display = "inline-flex";
+          missBadge.textContent = `Missing Folder(s): ${missingPrompts.length} (Click to Resolve)`;
+        } else {
+          missBadge.style.display = "none";
+        }
+      }
+
+      const dock = $("drivePiesDock");
+      const grid = $("drivePiesGrid");
+      if (!dock || !grid) return;
+
+      const onlineDrives = (d.drives || []).map((dr) => ({
+        drive: `${String(dr.letter || "").replace(/:$/, "").toUpperCase()}:`,
+        online: true,
+        used_pct: Math.max(0, Math.min(100, Number(dr.used_pct || 0))),
+        free_gb: Number(dr.free_gb || 0),
+        total_gb: Number(dr.total_gb || 0),
+      }));
+      const seenDrives = new Set(onlineDrives.map((x) => x.drive));
+      for (const f of offlineFolders) {
+        const tag = getDriveTag(f.path);
+        if (tag && tag !== "DRIVE" && !seenDrives.has(tag)) {
+          seenDrives.add(tag);
+          onlineDrives.push({ drive: tag, online: false, used_pct: 0, free_gb: 0, total_gb: 0 });
+        }
+      }
+
+      if (!onlineDrives.length) {
+        dock.style.display = "none";
+        return;
+      }
+
+      dock.style.display = "block";
+      const r = 22;
+      const circ = 2 * Math.PI * r;
+      grid.innerHTML = onlineDrives.map((dr) => {
+        if (!dr.online || !dr.total_gb) {
+          return `
+            <div class="drive-pie-card offline" title="${esc(dr.drive)} is offline">
+              <svg class="drive-pie-svg" viewBox="0 0 58 58" aria-hidden="true">
+                <circle cx="29" cy="29" r="${r}" fill="none" stroke="#3a3a3a" stroke-width="8"></circle>
+                <text x="29" y="33" text-anchor="middle" fill="#f05050" font-size="10" font-weight="700">OFF</text>
+              </svg>
+              <div class="drive-pie-label">${esc(dr.drive)}</div>
+              <div class="drive-pie-sub" style="color:var(--red);">Offline</div>
+            </div>
+          `;
+        }
+        const usedDash = ((dr.used_pct / 100) * circ).toFixed(1);
+        const ringColor = dr.used_pct >= 90 ? "#f05050" : (dr.used_pct >= 75 ? "#f0ad4e" : "#35c5f4");
+        const freeLabel = dr.free_gb >= 1000 ? `${(dr.free_gb / 1024).toFixed(1)} TB` : `${Math.round(dr.free_gb)} GB`;
+        const totalLabel = dr.total_gb >= 1000 ? `${(dr.total_gb / 1024).toFixed(1)} TB` : `${Math.round(dr.total_gb)} GB`;
+        return `
+          <div class="drive-pie-card" title="${esc(dr.drive)} — Used: ${dr.used_pct}% | Free: ${dr.free_gb} GB of ${dr.total_gb} GB">
+            <svg class="drive-pie-svg" viewBox="0 0 58 58" aria-label="${esc(dr.drive)} ${dr.used_pct}% used">
+              <circle cx="29" cy="29" r="${r}" fill="none" stroke="#27c24c" stroke-opacity="0.35" stroke-width="8"></circle>
+              <circle cx="29" cy="29" r="${r}" fill="none" stroke="${ringColor}" stroke-width="8"
+                stroke-dasharray="${usedDash} ${circ.toFixed(1)}" transform="rotate(-90 29 29)"></circle>
+              <text x="29" y="33" text-anchor="middle" fill="#ffffff" font-size="10" font-weight="700">${Math.round(dr.used_pct)}%</text>
+            </svg>
+            <div class="drive-pie-label">${esc(dr.drive)}</div>
+            <div class="drive-pie-sub">${freeLabel} free / ${totalLabel}</div>
+          </div>
+        `;
+      }).join("");
     }
 
     async function refreshDrives() {
-      state.drives = await api("/api/drives/overview");
-      renderDrivesModal();
+      try {
+        state.drives = await api("/api/drives/overview");
+        renderDrivePiesDock(state.drives);
+        if ($("dlgDrives").open) renderDrivesModal();
+      } catch (_) {}
     }
 
     function renderDrivesModal() {
@@ -1575,16 +2182,8 @@
         </li>`;
       }).join("") || '<li class="empty-state">No download/intake folders configured.</li>';
 
-      // Bottom-right Drive Storage Pie Charts
-      $("drivePiesContainer").innerHTML = (d.drives || []).map((dr) => `
-        <div class="pie-card">
-          ${buildPieSvg(dr.used_pct)}
-          <div>
-            <strong>${esc(dr.letter)}:</strong> <span class="muted">${dr.used_pct}%</span>
-            <div class="muted">${dr.free_gb} / ${dr.total_gb} GB free</div>
-          </div>
-        </div>
-      `).join("");
+      // Sync floating bottom-right Drive Storage Pie Charts
+      renderDrivePiesDock(d);
     }
 
     function startImportCountdown(path) {
@@ -1751,12 +2350,15 @@
           $("maintenanceDisksContainer").innerHTML = '<div class="empty-state">No physical disk telemetry available.</div>';
           return;
         }
-        let html = '<table><thead><tr><th>Drive</th><th>Device</th><th>Media Type</th><th>Bus</th><th>Defrag Eligibility</th></tr></thead><tbody>';
+        let html = '<table><thead><tr><th>Drive</th><th>Device</th><th>Media Type</th><th>Bus</th><th>Defrag Eligibility</th><th>Free-Space Consolidation</th></tr></thead><tbody>';
         for (const dk of disks) {
           const pill = dk.defrag_eligible
             ? '<span class="pill ok">ELIGIBLE (HDD)</span>'
             : '<span class="pill warn">SKIPPED (' + esc(dk.media_type) + ')</span>';
-          html += `<tr><td><strong>${esc(dk.drive_letter)}:\\</strong></td><td>${esc(dk.friendly_name)}</td><td>${esc(dk.media_type)}</td><td>${esc(dk.bus_type)}</td><td>${pill}</td></tr>`;
+          const actBtn = dk.defrag_eligible
+            ? `<button type="button" class="btn-sm btn-warn" data-consolidate-drive="${esc(dk.drive_letter)}:">Consolidate Free Space (/X)</button>`
+            : '<span class="muted">HDD only</span>';
+          html += `<tr><td><strong>${esc(dk.drive_letter)}:\\</strong></td><td>${esc(dk.friendly_name)}</td><td>${esc(dk.media_type)}</td><td>${esc(dk.bus_type)}</td><td>${pill}</td><td>${actBtn}</td></tr>`;
         }
         html += "</tbody></table>";
         $("maintenanceDisksContainer").innerHTML = html;
@@ -1769,22 +2371,64 @@
     async function refreshQuarantine() {
       try {
         const q = await api("/api/quarantine");
+        state.quarantine = q || { items: [] };
         const items = q.items || [];
+        const diskCount = typeof q.disk_count === "number" ? q.disk_count : items.filter((it) => it.exists_on_disk).length;
+        const staleCount = typeof q.stale_log_count === "number" ? q.stale_log_count : (items.length - diskCount);
+        const totalBytes = typeof q.total_bytes === "number"
+          ? q.total_bytes
+          : items.filter((it) => it.exists_on_disk).reduce((acc, it) => acc + Number(it.size_bytes || 0), 0);
+
+        if ($("quarantineCountBadge")) $("quarantineCountBadge").textContent = String(items.length);
+
+        const cleanBtn = $("btnCleanQuarantineLog");
+        if (cleanBtn) {
+          cleanBtn.disabled = staleCount === 0;
+          cleanBtn.textContent = staleCount > 0
+            ? `Clean Log (${staleCount} Stale / Recycle Bin)`
+            : "Clean Stale / Recycle Bin Log";
+        }
+
+        const purgeAllBtn = $("btnPurgeAllQuarantine");
+        if (purgeAllBtn) {
+          purgeAllBtn.disabled = items.length === 0;
+          purgeAllBtn.textContent = items.length === 0
+            ? "Purge All Quarantined Files"
+            : (diskCount > 0
+                ? `Purge All (${items.length} item(s) / ${fmtBytes(totalBytes)})`
+                : `Clear All (${items.length} log item(s))`);
+        }
+
+        const sumEl = $("quarantineSummaryText");
+        if (sumEl) {
+          if (!items.length) {
+            sumEl.textContent = "Inspect, restore, or permanently purge quarantined duplicates, clutter, and pruned leftovers.";
+          } else {
+            const staleNote = staleCount > 0 ? ` &bull; <strong>${staleCount}</strong> in Windows Recycle Bin / already removed from disk` : "";
+            sumEl.innerHTML = `Found <strong>${items.length}</strong> quarantined item(s): <strong>${diskCount}</strong> on disk (<strong>${fmtBytes(totalBytes)}</strong> reclaimable)${staleNote}.`;
+          }
+        }
+
         const el = $("quarantineContainer");
         if (!items.length) {
-          el.innerHTML = '<div class="empty-state">Quarantine log is empty.</div>';
+          el.innerHTML = '<div class="empty-state">Quarantine is empty across your online drives and log.</div>';
           return;
         }
         let html = '<table><thead><tr><th>Original Path</th><th>Location</th><th>Size</th><th>Reason</th><th>Actions</th></tr></thead><tbody>';
         for (const it of items) {
+          const isRecycle = it.quarantine_path === "Windows Recycle Bin";
+          const locPill = it.exists_on_disk
+            ? '<span class="pill ok">On Disk</span>'
+            : (isRecycle ? '<span class="pill warn">Recycle Bin</span>' : '<span class="pill danger">Missing</span>');
+          const purgeLabel = it.exists_on_disk ? "Purge" : "Clean Log";
           html += `<tr>
             <td class="mono">${esc(it.original_path)}</td>
-            <td class="mono">${esc(it.quarantine_path)}</td>
+            <td class="mono">${locPill} ${esc(it.quarantine_path)}</td>
             <td>${fmtBytes(it.size_bytes)}</td>
             <td>${esc(it.reason)}</td>
             <td class="toolbar">
-              ${it.exists_on_disk ? `<button type="button" class="btn-sm btn-primary" data-restore-q="${esc(it.id)}">Restore</button>` : ""}
-              <button type="button" class="btn-sm btn-danger" data-purge-q="${esc(it.id)}">Purge</button>
+              ${it.exists_on_disk && !String(it.id || "").startsWith("disk:") ? `<button type="button" class="btn-sm btn-primary" data-restore-q="${esc(it.id)}">Restore</button>` : ""}
+              <button type="button" class="btn-sm btn-danger" data-purge-q="${esc(it.id)}" data-on-disk="${it.exists_on_disk ? "1" : "0"}">${purgeLabel}</button>
             </td>
           </tr>`;
         }
@@ -1874,9 +2518,15 @@
       $("chkAutoRegister").checked = Boolean(c.auto_register_unmapped);
       $("chkAutoPurgeEmptyIntake").checked = c.auto_purge_empty_intake !== false;
       $("chkUseSonarrQualityProfiles").checked = c.use_sonarr_quality_profiles !== false;
+      $("chkAutoScanEnabled").checked = c.auto_scan_enabled !== false;
+      $("inpAutoScanIntervalMin").value = Number(c.auto_scan_interval_minutes || 5);
       $("selCopyEngine").value = c.copy_engine || "rf_copy";
       $("inpCopySpeedLimitMbs").value = Number(c.copy_speed_limit_mbs || 0);
       $("chkVerifyCopiedFiles").checked = Boolean(c.verify_copied_files);
+      $("postMoveAutoContigToggle").checked = c.post_move_auto_contig !== false;
+      $("waitForPeerDiskOpsToggle").checked = c.wait_for_peer_disk_ops !== false;
+      $("autoRunLibraryMaintenanceToggle").checked = Boolean(c.auto_run_library_maintenance);
+      $("inpQuarantineRetentionDays").value = Number(c.quarantine_retention_days || 0);
       $("updateCheckResult").textContent = "";
     }
 
@@ -1892,9 +2542,13 @@
       document.querySelector("nav.tabs").addEventListener("click", (e) => {
         const btn = e.target.closest("button[data-tab]");
         if (!btn) return;
-        document.querySelectorAll("nav.tabs button[data-tab]").forEach((b) => b.classList.remove("active"));
+        document.querySelectorAll("nav.tabs button[data-tab]").forEach((b) => {
+          b.classList.remove("active");
+          b.removeAttribute("aria-current");
+        });
         document.querySelectorAll("section.panel").forEach((p) => p.classList.remove("active"));
         btn.classList.add("active");
+        btn.setAttribute("aria-current", "page");
         const tab = btn.dataset.tab;
         $("panel-" + tab).classList.add("active");
         if (tab === "groups") refreshSeriesGroups();
@@ -1903,13 +2557,20 @@
         if (tab === "quarantine") refreshQuarantine();
       });
 
-      // Generic dialog close buttons
+      // Generic dialog close buttons & light-dismiss backdrop fallback
       document.addEventListener("click", (e) => {
         const closeBtn = e.target.closest("[data-close-dialog]");
         if (closeBtn) {
           const dlg = $(closeBtn.dataset.closeDialog);
           if (dlg && dlg.open) dlg.close();
         }
+      });
+      document.querySelectorAll("dialog.app-dialog").forEach((dlg) => {
+        dlg.addEventListener("click", (e) => {
+          const cb = dlg.getAttribute("closedby");
+          if (cb === "closerequest" || cb === "none") return;
+          if (e.target === dlg) dlg.close();
+        });
       });
 
       // Header buttons
@@ -1932,6 +2593,13 @@
 
       $("btnOpenDrives").addEventListener("click", async () => {
         await refreshDrives();
+        renderDrivesModal();
+        $("dlgDrives").showModal();
+      });
+
+      $("missingFoldersBadge").addEventListener("click", async () => {
+        await refreshDrives();
+        renderDrivesModal();
         $("dlgDrives").showModal();
       });
 
@@ -1941,9 +2609,33 @@
         $("dlgJobs").showModal();
       });
 
+      $("jobStatusBadge").addEventListener("click", async () => {
+        await refreshJobs();
+        renderJobsModal();
+        $("dlgJobs").showModal();
+      });
+
       $("btnOpenSettings").addEventListener("click", async () => {
         await loadSettingsIntoModal();
         $("dlgSettings").showModal();
+      });
+
+      $("btnOpenUpdateCheck").addEventListener("click", () => {
+        $("updateCheckModalResult").innerHTML = `Current Version: <strong id="updateCheckModalVersion">${esc($("versionBadge").textContent || "v1.2.0")}</strong> &mdash; Ready to check.`;
+        $("dlgUpdateCheck").showModal();
+      });
+
+      $("btnConfirmCheckUpdate").addEventListener("click", async () => {
+        const out = $("updateCheckModalResult");
+        out.textContent = "Checking GitHub Releases...";
+        try {
+          const r = await api("/api/check_update", "POST", {});
+          out.textContent = r.update_available
+            ? `Update available: ${r.latest_version} (current ${r.current_version})`
+            : `Up to date (${r.current_version}).`;
+        } catch (e) {
+          out.textContent = "Check failed: " + e.message;
+        }
       });
 
       $("btnOpenAbout").addEventListener("click", () => $("dlgAbout").showModal());
@@ -1976,27 +2668,139 @@
         } catch (e) { toast(e.message, "err"); }
       });
 
+      $("unimportedSeriesContainer").addEventListener("click", async (e) => {
+        const impBtn = e.target.closest("[data-import-unimported]");
+        if (impBtn) {
+          const u = (state.scan.unimported_series || []).find((x) => x.id === impBtn.dataset.importUnimported);
+          if (!u) return;
+          openImportSeriesModal({
+            unimportedId: u.id,
+            folderName: u.folder_name,
+            cleanTitle: u.clean_title || u.folder_name,
+            folderPath: u.path,
+            rootFolder: u.root_folder
+          });
+          return;
+        }
+        const recBtn = e.target.closest("[data-reconcile-unimported]");
+        if (recBtn) {
+          try {
+            await api("/api/unimported_series/reconcile", "POST", { id: recBtn.dataset.reconcileUnimported });
+            toast("Reconcile & prune job queued.", "ok");
+            refreshJobs();
+          } catch (err) { toast(err.message, "err"); }
+        }
+      });
+
+      $("btnImportSeriesLookup").addEventListener("click", () => runImportSeriesLookup());
+      $("importSeriesCandidatesContainer").addEventListener("click", (e) => {
+        const card = e.target.closest("[data-select-tvdb]");
+        if (!card) return;
+        state.importModal.selectedTvdbId = Math.floor(Number(card.dataset.selectTvdb));
+        const cand = (state.importModal.candidates || []).find((c) => c.tvdbId === state.importModal.selectedTvdbId);
+        if (cand && cand.seriesType) $("selImportSeriesType").value = cand.seriesType;
+        renderImportSeriesCandidates();
+      });
+      $("btnConfirmImportSeries").addEventListener("click", async () => {
+        if (!state.importModal.selectedTvdbId) {
+          toast("Select a matching TV series from the search results first.", "warn");
+          return;
+        }
+        const btn = $("btnConfirmImportSeries");
+        btn.disabled = true;
+        try {
+          const payload = {
+            id: state.importModal.unimportedId || "",
+            stranded_id: state.importModal.strandedId || "",
+            tvdb_id: state.importModal.selectedTvdbId,
+            query: $("inpImportSeriesQuery").value.trim(),
+            quality_profile_id: Math.floor(Number($("selImportQualityProfile").value || 1)),
+            monitor_mode: $("selImportMonitorMode").value || "all",
+            series_type: $("selImportSeriesType").value || "standard",
+            rename_folder: $("chkImportRenameFolder").checked,
+            root_folder: state.importModal.strandedId ? $("selImportRootFolder").value : state.importModal.rootFolder
+          };
+          const r = await api("/api/unimported_series/import", "POST", payload);
+          $("dlgImportSeries").close();
+          toast(r.message || "Series imported into Sonarr.", "ok");
+          refreshScanResults();
+          refreshHealth();
+          refreshJobs();
+        } catch (err) {
+          toast(err.message, "err");
+        } finally {
+          btn.disabled = false;
+        }
+      });
+
       $("intakeContainer").addEventListener("click", async (e) => {
+        const impBtn = e.target.closest("[data-import-stranded]");
+        if (impBtn) {
+          const s = (state.scan.stranded || []).find((x) => x.id === impBtn.dataset.importStranded);
+          if (!s) return;
+          const selEl = $("intakeContainer").querySelector(`[data-intake-dest-for="${s.id}"]`);
+          openImportSeriesModal({
+            strandedId: s.id,
+            folderName: s.title,
+            cleanTitle: s.clean_title || s.title,
+            folderPath: s.source_dir,
+            rootFolder: selEl ? selEl.value : ((s.available_roots || [])[0] || "")
+          });
+          return;
+        }
         const btn = e.target.closest("[data-route-intake]");
         if (!btn) return;
         try {
-          const r = await api("/api/intake/route", "POST", { id: btn.dataset.routeIntake });
+          const sid = btn.dataset.routeIntake;
+          const selEl = $("intakeContainer").querySelector(`[data-intake-dest-for="${sid}"]`);
+          const payload = { id: sid };
+          if (selEl && selEl.value) payload.dest_root = selEl.value;
+          const r = await api("/api/intake/route", "POST", payload);
           toast(r.deferred ? "Locked/seeding: added to persistent Retry Schedule." : "Intake route queued.", r.deferred ? "warn" : "ok");
           refreshJobs();
         } catch (err) { toast(err.message, "err"); }
       });
 
-      // Empty folder pruning & stale season rescue
+      // Empty folder pruning, redundant season consolidation & episode repair
       $("emptyFoldersContainer").addEventListener("click", async (e) => {
+        const repAllBtn = e.target.closest("[data-repair-all-episodes]");
+        if (repAllBtn) {
+          try {
+            const r = await api("/api/maintenance/repair_episodes", "POST", { all: true });
+            toast(`Queued repair for ${r.queued || 0} episode(s).`, "ok");
+            refreshJobs();
+          } catch (err) { toast(err.message, "err"); }
+          return;
+        }
+        const repBtn = e.target.closest("[data-repair-episode]");
+        if (repBtn) {
+          try {
+            await api("/api/maintenance/repair_episodes", "POST", { id: repBtn.dataset.repairEpisode });
+            toast("Episode repair job queued.", "ok");
+            refreshJobs();
+          } catch (err) { toast(err.message, "err"); }
+          return;
+        }
+        const allStaleBtn = e.target.closest("[data-consolidate-all-stale]");
+        if (allStaleBtn) {
+          try {
+            const r = await api("/api/stale_seasons/consolidate_all", "POST", {});
+            toast(`Queued consolidation & pruning for ${r.queued || 0} redundant season folder(s).`, "ok");
+            refreshJobs();
+          } catch (err) { toast(err.message, "err"); }
+          return;
+        }
         const rescueBtn = e.target.closest("[data-rescue-stale]");
         if (rescueBtn) {
           const pruneAfter = rescueBtn.dataset.pruneAfter === "1";
+          const resolveDups = rescueBtn.dataset.resolveDups !== "0";
           try {
             await api("/api/stale_seasons/rescue_and_prune", "POST", {
               id: rescueBtn.dataset.rescueStale,
-              prune_after: pruneAfter
+              prune_after: pruneAfter,
+              resolve_duplicates: resolveDups
             });
-            toast(pruneAfter ? "Rescue, rename & prune job queued." : "Rescue & rename job queued.", "ok");
+            toast(pruneAfter ? "Consolidate, deduplicate & prune job queued." : "Rescue & rename job queued.", "ok");
             refreshJobs();
           } catch (err) { toast(err.message, "err"); }
           return;
@@ -2022,6 +2826,9 @@
           refreshJobs();
         } catch (err) { toast(err.message, "err"); }
       });
+
+      $("btnRunFullLibraryMaint").addEventListener("click", () => runFullLibraryMaintenance());
+      $("btnRunFullLibraryMaint2").addEventListener("click", () => runFullLibraryMaintenance());
 
       // Drives modal actions
       $("btnAddLibraryFolder").addEventListener("click", () => {
@@ -2246,9 +3053,46 @@
           toast(r.message, "warn");
         } catch (e) { toast(e.message, "err"); }
       });
+      $("maintenanceDisksContainer").addEventListener("click", async (e) => {
+        const btn = e.target.closest("[data-consolidate-drive]");
+        if (!btn) return;
+        const drv = btn.dataset.consolidateDrive;
+        if (!confirm(`Run Windows free-space consolidation (defrag ${drv} /X) on HDD ${drv}?`)) return;
+        try {
+          const r = await api("/api/maintenance/consolidate_free_space", "POST", { drive: drv });
+          toast(r.message || `Queued defrag ${drv} /X.`, "ok");
+          refreshJobs();
+        } catch (err) { toast(err.message, "err"); }
+      });
 
       // Quarantine
       $("btnRefreshQuarantine").addEventListener("click", refreshQuarantine);
+      $("btnCleanQuarantineLog").addEventListener("click", async () => {
+        const staleCount = Number((state.quarantine && state.quarantine.stale_log_count) || 0);
+        if (staleCount <= 0) return;
+        if (!confirm(`Remove ${staleCount} Recycle Bin / missing entry(ies) from the quarantine log?\n\nFiles still on disk inside _SonarrCompanion_Quarantine folders will be kept.`)) return;
+        try {
+          const r = await api("/api/quarantine/purge", "POST", { clean_missing_only: true });
+          toast(`Cleaned ${r.purged || 0} stale / Recycle Bin quarantine log entry(ies).`, "ok");
+          refreshQuarantine();
+        } catch (err) { toast(err.message, "err"); }
+      });
+      $("btnPurgeAllQuarantine").addEventListener("click", async () => {
+        const items = (state.quarantine && state.quarantine.items) || [];
+        if (!items.length) return;
+        const diskCount = Number((state.quarantine && state.quarantine.disk_count) || 0);
+        const totalBytes = Number((state.quarantine && state.quarantine.total_bytes) || 0);
+        const msg = diskCount > 0
+          ? `Permanently delete ALL ${items.length} quarantined item(s) (${fmtBytes(totalBytes)} on disk) and clear the quarantine log?\n\nThis cannot be undone.`
+          : `Clear all ${items.length} quarantine log record(s)?`;
+        if (!confirm(msg)) return;
+        try {
+          const r = await api("/api/quarantine/purge", "POST", { all: true });
+          toast(`Purged ${r.purged || 0} quarantined item(s) (${fmtBytes(r.freed_bytes || 0)} freed).`, "warn");
+          refreshQuarantine();
+          refreshDrives();
+        } catch (err) { toast(err.message, "err"); }
+      });
       $("quarantineContainer").addEventListener("click", async (e) => {
         const resBtn = e.target.closest("[data-restore-q]");
         if (resBtn) {
@@ -2256,16 +3100,22 @@
             await api("/api/quarantine/restore", "POST", { id: resBtn.dataset.restoreQ });
             toast("Item restored from quarantine.", "ok");
             refreshQuarantine();
+            refreshDrives();
           } catch (err) { toast(err.message, "err"); }
           return;
         }
         const purgeBtn = e.target.closest("[data-purge-q]");
         if (purgeBtn) {
-          if (!confirm("Permanently delete this quarantined item?")) return;
+          const onDisk = purgeBtn.dataset.onDisk === "1";
+          const promptMsg = onDisk
+            ? "Permanently delete this quarantined item from disk? This cannot be undone."
+            : "Remove this Recycle Bin / missing record from the quarantine log?";
+          if (!confirm(promptMsg)) return;
           try {
             await api("/api/quarantine/purge", "POST", { id: purgeBtn.dataset.purgeQ });
-            toast("Item permanently purged.", "warn");
+            toast(onDisk ? "Item permanently purged from disk." : "Quarantine log entry removed.", "warn");
             refreshQuarantine();
+            if (onDisk) refreshDrives();
           } catch (err) { toast(err.message, "err"); }
         }
       });
@@ -2443,23 +3293,27 @@
             auto_register_unmapped: $("chkAutoRegister").checked,
             auto_purge_empty_intake: $("chkAutoPurgeEmptyIntake").checked,
             use_sonarr_quality_profiles: $("chkUseSonarrQualityProfiles").checked,
+            auto_scan_enabled: $("chkAutoScanEnabled").checked,
+            auto_scan_interval_minutes: Math.max(1, Math.min(1440, Math.floor(Number($("inpAutoScanIntervalMin").value || 5)) || 5)),
             copy_engine: $("selCopyEngine").value || "rf_copy",
             copy_speed_limit_mbs: Math.max(0, Math.floor(Number($("inpCopySpeedLimitMbs").value || 0)) || 0),
-            verify_copied_files: $("chkVerifyCopiedFiles").checked
+            verify_copied_files: $("chkVerifyCopiedFiles").checked,
+            post_move_auto_contig: $("postMoveAutoContigToggle").checked,
+            wait_for_peer_disk_ops: $("waitForPeerDiskOpsToggle").checked,
+            auto_run_library_maintenance: $("autoRunLibraryMaintenanceToggle").checked,
+            quarantine_retention_days: Math.max(0, Math.floor(Number($("inpQuarantineRetentionDays").value || 0)) || 0)
           });
           $("dlgSettings").close();
+          updateAutoScanBadge(
+            $("chkAutoScanEnabled").checked,
+            Math.max(1, Math.min(1440, Math.floor(Number($("inpAutoScanIntervalMin").value || 5)) || 5))
+          );
           toast("Settings saved.", "ok");
         } catch (e) { toast(e.message, "err"); }
       });
-      $("btnCheckUpdate").addEventListener("click", async () => {
-        if (!confirm("Contact api.github.com to check for the latest Sonarr Companion release?")) return;
-        $("updateCheckResult").textContent = "Checking...";
-        try {
-          const r = await api("/api/check_update", "POST", {});
-          $("updateCheckResult").textContent = r.update_available
-            ? `Update available: ${r.latest_version} (current ${r.current_version})`
-            : `Up to date (${r.current_version}).`;
-        } catch (e) { $("updateCheckResult").textContent = "Check failed: " + e.message; }
+      $("btnCheckUpdate").addEventListener("click", () => {
+        $("updateCheckModalResult").innerHTML = `Current Version: <strong id="updateCheckModalVersion">${esc($("versionBadge").textContent || "v1.2.0")}</strong> &mdash; Ready to check.`;
+        $("dlgUpdateCheck").showModal();
       });
 
       // Auto-sync with Sonarr on dashboard load if configured and not yet synced
@@ -2478,8 +3332,35 @@
         }
       }
 
+      // Browser tab reuse & wake-up coordination
+      window.name = "sonarr_companion_ui";
+      document.addEventListener("visibilitychange", () => {
+        if (!document.hidden) {
+          refreshHealth();
+          refreshJobs();
+        }
+      });
+      window.addEventListener("focus", () => {
+        refreshHealth();
+        refreshJobs();
+      });
+      if (typeof BroadcastChannel === "function") {
+        try {
+          const ch = new BroadcastChannel("arr_companion_sonarr");
+          ch.addEventListener("message", (ev) => {
+            if (ev.data && ev.data.type === "tab_opened") {
+              refreshHealth();
+              refreshJobs();
+            }
+          });
+          ch.postMessage({ type: "tab_opened", ts: Date.now() });
+        } catch (_) {}
+      }
+
       // Initial load + periodic polling
       refreshHealth();
+      refreshDrives();
+      refreshQuarantine();
       refreshScanResults();
       refreshJobs();
       autoSyncSonarrOnLoad();
@@ -2487,6 +3368,9 @@
         refreshJobs();
         if (state.jobs.active_count > 0) refreshScanResults();
       }, 2000);
+      setInterval(() => {
+        if (!document.hidden) refreshDrives();
+      }, 60000);
     });
   </script>
 </body>

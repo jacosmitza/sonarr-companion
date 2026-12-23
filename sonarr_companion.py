@@ -1,9 +1,10 @@
 # Author: Jaco Smit & Google Gemini
-# Date: 2026-12-01
+# Date: 2026-12-22
 # Sonarr Companion - Local-First Multi-Drive TV Series Organiser for Sonarr v3/v4
 
 from __future__ import annotations
 
+import atexit
 import base64
 import concurrent.futures
 import contextlib
@@ -55,6 +56,7 @@ BIND_HOST = "127.0.0.1"
 BIND_PORT = 8086
 SERVER_INSTANCE_ID = f"{os.getpid()}-{int(time.time() * 1000)}"
 _CLIENT_CONNECTED_EVENT = threading.Event()
+_LAST_CLIENT_POLL_TS = 0.0
 PEER_APP_NAME = "Radarr Companion"
 PEER_HOST = "127.0.0.1"
 PEER_PORT = 8085
@@ -169,6 +171,7 @@ DRIVE_CACHE_LOCK = threading.Lock()
 SCAN_STATE_LOCK = threading.RLock()
 
 _LAST_SONARR_WRITE_TS = 0.0
+_LAST_SCAN_COMPLETED_TS = 0.0
 _ACTIVE_TRANSFERS: Set[str] = set()
 _DRIVE_CACHE: Dict[str, Any] = {"ts": 0.0, "drives": []}
 _SHUTDOWN_EVENT = threading.Event()
@@ -190,18 +193,23 @@ _SONARR_CACHE: Dict[str, Any] = {
 }
 
 _SCAN_RESULTS: Dict[str, Any] = {
+    "scan_seq": 0,
     "last_scan_at": None,
     "duplicates": [],
     "stranded": [],
+    "unimported_series": [],
     "empty_folders": [],
     "stale_season_folders": [],
+    "malformed_episodes": [],
     "missing_roots": [],
     "stats": {
         "video_files_scanned": 0,
         "duplicate_groups": 0,
         "stranded_items": 0,
+        "unimported_series": 0,
         "empty_folders": 0,
         "stale_season_folders": 0,
+        "malformed_episodes": 0,
         "intake_purged": 0,
     },
 }
@@ -218,10 +226,17 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "min_episode_mb": 45,
     "auto_register_unmapped": False,
     "auto_purge_empty_intake": True,
+    "auto_run_library_maintenance": False,
+    "quarantine_retention_days": 0,
     "use_sonarr_quality_profiles": True,
     "copy_engine": "rf_copy",  # rf_copy (Rust sidecar) | fast_win32 | python
     "copy_speed_limit_mbs": 0,
     "verify_copied_files": False,
+    "post_move_auto_contig": True,
+    "wait_for_peer_disk_ops": True,
+    "auto_scan_enabled": True,
+    "auto_scan_interval_minutes": 5,
+    "defrag_x_last_runs": {},
     "torrent_client": "none",  # none | qbittorrent | transmission | deluge
     "torrent_url": "http://127.0.0.1:8080",
     "torrent_username": "",
@@ -448,6 +463,16 @@ def sanitise_filename(name: str) -> str:
     return cleaned or "Untitled"
 
 
+def _win_long_path(path: str) -> str:
+    """Apply the Windows extended-length prefix (\\\\?\\) when a path approaches MAX_PATH."""
+    p = norm_path(path)
+    if os.name != "nt" or len(p) < 240 or p.startswith("\\\\?\\"):
+        return p
+    if p.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + p.lstrip("\\")
+    return "\\\\?\\" + p
+
+
 def utc_now_iso() -> str:
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -541,6 +566,13 @@ def init_db() -> None:
                     reason TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS mediainfo_cache (
+                    path_key TEXT PRIMARY KEY,
+                    size_bytes INTEGER NOT NULL,
+                    mtime_ns INTEGER NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
                 """
             )
             conn.commit()
@@ -561,6 +593,12 @@ def load_config(include_secrets: bool = False) -> Dict[str, Any]:
                     cfg[r["key"]] = r["value"]
         finally:
             conn.close()
+
+    cfg["auto_scan_enabled"] = bool(cfg.get("auto_scan_enabled", True))
+    try:
+        cfg["auto_scan_interval_minutes"] = max(1, min(1440, int(cfg.get("auto_scan_interval_minutes", 5) or 5)))
+    except (TypeError, ValueError):
+        cfg["auto_scan_interval_minutes"] = 5
 
     if include_secrets:
         cfg["sonarr_api_key"] = dpapi_decrypt(str(cfg.get("sonarr_api_key") or ""))
@@ -622,6 +660,13 @@ def save_config(incoming: Dict[str, Any]) -> Dict[str, Any]:
                 merged_cfg["sonarr_api_key"] = ""
             if incoming.get("clear_torrent_password"):
                 merged_cfg["torrent_password"] = ""
+            merged_cfg["auto_scan_enabled"] = bool(merged_cfg.get("auto_scan_enabled", True))
+            try:
+                merged_cfg["auto_scan_interval_minutes"] = max(
+                    1, min(1440, int(merged_cfg.get("auto_scan_interval_minutes", 5) or 5))
+                )
+            except (TypeError, ValueError):
+                merged_cfg["auto_scan_interval_minutes"] = 5
 
             for k, v in merged_cfg.items():
                 conn.execute(
@@ -719,6 +764,312 @@ LOCAL_SCAN_STATE: Dict[str, Any] = {
     "started_at": 0.0,
 }
 
+PEER_DISK_OP_LOCK = threading.Lock()
+PEER_DISK_OP_STATE: Dict[str, Any] = {
+    "active": False,
+    "operation": "",
+    "drives": [],
+    "detail": "",
+    "progress": 0,
+    "started_at": 0.0,
+}
+_PEER_STATUS_CACHE: Dict[str, Any] = {"ts": 0.0, "data": None}
+_PEER_STATUS_CACHE_LOCK = threading.Lock()
+PEER_LOCK_STALE_SECONDS = 35.0
+PEER_SELF_LOCK_NAME = "sonarr_companion.json"
+PEER_OTHER_LOCK_NAME = "radarr_companion.json"
+
+
+def _get_peer_lock_dir() -> pathlib.Path:
+    base = os.environ.get("LOCALAPPDATA") or os.environ.get("TEMP") or str(BASE_DIR)
+    lock_dir = pathlib.Path(base) / "ArrCompanion" / "disk_locks"
+    try:
+        lock_dir.mkdir(parents=True, exist_ok=True)
+        return lock_dir
+    except OSError:
+        fallback = pathlib.Path(os.environ.get("TEMP") or str(BASE_DIR)) / "ArrCompanion" / "disk_locks"
+        fallback.mkdir(parents=True, exist_ok=True)
+        return fallback
+
+
+def _normalise_drive_list(drives: Any) -> List[str]:
+    out: List[str] = []
+    seen: Set[str] = set()
+    for d in (drives or []):
+        s = str(d or "").strip()
+        if not s:
+            continue
+        drv = os.path.splitdrive(s)[0] if (len(s) > 2 or "\\" in s or "/" in s) else s
+        drv = drv.rstrip("\\/").upper()
+        if len(drv) == 1 and drv.isalpha():
+            drv = drv + ":"
+        if drv and drv not in seen:
+            seen.add(drv)
+            out.append(drv)
+    return sorted(out)
+
+
+def _is_pid_alive(pid: int) -> bool:
+    try:
+        pid_int = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid_int <= 0:
+        return False
+    if pid_int == os.getpid():
+        return True
+    if os.name == "nt":
+        try:
+            k32 = ctypes.windll.kernel32
+            k32.OpenProcess.argtypes = [ctypes.wintypes.DWORD, ctypes.wintypes.BOOL, ctypes.wintypes.DWORD]
+            k32.OpenProcess.restype = ctypes.wintypes.HANDLE
+            k32.GetExitCodeProcess.argtypes = [ctypes.wintypes.HANDLE, ctypes.POINTER(ctypes.wintypes.DWORD)]
+            k32.GetExitCodeProcess.restype = ctypes.wintypes.BOOL
+            k32.CloseHandle.argtypes = [ctypes.wintypes.HANDLE]
+            k32.CloseHandle.restype = ctypes.wintypes.BOOL
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            STILL_ACTIVE = 259
+            h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid_int)
+            if not h:
+                return False
+            try:
+                code = ctypes.wintypes.DWORD(0)
+                if k32.GetExitCodeProcess(h, ctypes.byref(code)):
+                    return int(code.value) == STILL_ACTIVE
+                return False
+            finally:
+                k32.CloseHandle(h)
+        except Exception:
+            return True
+    try:
+        os.kill(pid_int, 0)
+        return True
+    except OSError:
+        return False
+
+
+def _write_self_peer_lockfile() -> None:
+    """Atomically writes or clears sonarr_companion.json in the shared ArrCompanion disk_locks directory."""
+    try:
+        lock_path = _get_peer_lock_dir() / PEER_SELF_LOCK_NAME
+        with LOCAL_SCAN_LOCK:
+            scan_active = bool(LOCAL_SCAN_STATE.get("active"))
+            scan_status = str(LOCAL_SCAN_STATE.get("status") or "")
+            scan_progress = int(LOCAL_SCAN_STATE.get("progress") or 0)
+            scan_started = float(LOCAL_SCAN_STATE.get("started_at") or 0.0)
+        with PEER_DISK_OP_LOCK:
+            op_active = bool(PEER_DISK_OP_STATE.get("active"))
+            op_type = str(PEER_DISK_OP_STATE.get("operation") or "")
+            op_drives = list(PEER_DISK_OP_STATE.get("drives") or [])
+            op_detail = str(PEER_DISK_OP_STATE.get("detail") or "")
+            op_progress = int(PEER_DISK_OP_STATE.get("progress") or 0)
+            op_started = float(PEER_DISK_OP_STATE.get("started_at") or 0.0)
+
+        busy = scan_active or op_active
+        if not busy:
+            try:
+                lock_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return
+
+        payload = {
+            "app": "sonarr_companion",
+            "display_name": APP_NAME,
+            "version": APP_VERSION,
+            "pid": os.getpid(),
+            "port": BIND_PORT,
+            "busy": True,
+            "scan_active": scan_active,
+            "operation": op_type if op_active else "scan",
+            "drives": op_drives if op_active else [],
+            "detail": op_detail if op_active else scan_status,
+            "progress": op_progress if op_active else scan_progress,
+            "started_at": op_started if op_active else scan_started,
+            "updated_at": time.time(),
+        }
+        tmp_path = lock_path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
+        tmp_path.write_text(json.dumps(payload), encoding="utf-8")
+        os.replace(str(tmp_path), str(lock_path))
+    except Exception:
+        pass
+
+
+def _read_peer_lockfile(lock_dir: Optional[pathlib.Path] = None) -> Optional[Dict[str, Any]]:
+    """Reads radarr_companion.json and returns it only if fresh (<= 35s) and PID is alive."""
+    try:
+        ldir = lock_dir or _get_peer_lock_dir()
+        peer_file = ldir / PEER_OTHER_LOCK_NAME
+        if not peer_file.is_file():
+            return None
+        data = json.loads(peer_file.read_text(encoding="utf-8", errors="replace") or "{}")
+        if not isinstance(data, dict):
+            return None
+        updated_at = float(data.get("updated_at") or 0.0)
+        if (time.time() - updated_at) > PEER_LOCK_STALE_SECONDS:
+            return None
+        pid = int(data.get("pid") or 0)
+        if pid > 0 and not _is_pid_alive(pid):
+            return None
+        return data
+    except Exception:
+        return None
+
+
+def update_peer_disk_op(detail: Optional[str] = None, progress: Optional[int] = None) -> None:
+    changed = False
+    with PEER_DISK_OP_LOCK:
+        if PEER_DISK_OP_STATE.get("active"):
+            if detail is not None:
+                PEER_DISK_OP_STATE["detail"] = str(detail)
+                changed = True
+            if progress is not None:
+                PEER_DISK_OP_STATE["progress"] = max(0, min(100, int(progress)))
+                changed = True
+    if changed:
+        _write_self_peer_lockfile()
+
+
+@contextlib.contextmanager
+def track_peer_disk_op(operation: str, drives: List[str], detail: str = ""):
+    """Marks a heavy local disk operation active in memory + sonarr_companion.json with 10s heartbeat."""
+    norm_drives = _normalise_drive_list(drives)
+    with PEER_DISK_OP_LOCK:
+        prev_state = dict(PEER_DISK_OP_STATE)
+        PEER_DISK_OP_STATE.update({
+            "active": True,
+            "operation": str(operation or "disk_op"),
+            "drives": norm_drives,
+            "detail": str(detail or ""),
+            "progress": 0,
+            "started_at": time.time(),
+        })
+    _write_self_peer_lockfile()
+    stop_hb = threading.Event()
+
+    def _hb_loop() -> None:
+        while not stop_hb.wait(10.0):
+            _write_self_peer_lockfile()
+
+    hb_thr = threading.Thread(target=_hb_loop, name="sc_peer_lock_hb", daemon=True)
+    hb_thr.start()
+    try:
+        yield
+    finally:
+        stop_hb.set()
+        hb_thr.join(timeout=1.0)
+        with PEER_DISK_OP_LOCK:
+            PEER_DISK_OP_STATE.update(prev_state)
+        _write_self_peer_lockfile()
+        notify_peer_scan_event("disk_op_done")
+
+
+def query_peer_disk_status(
+    peer_url: Optional[str] = None,
+    use_cache: bool = False,
+    lock_dir: Optional[pathlib.Path] = None,
+) -> Dict[str, Any]:
+    """
+    Returns unified Radarr Companion peer disk activity status combining live loopback HTTP
+    and the shared radarr_companion.json lockfile (with stale/dead-PID filtering).
+    """
+    now_ts = time.time()
+    if use_cache and lock_dir is None and peer_url is None:
+        with _PEER_STATUS_CACHE_LOCK:
+            if _PEER_STATUS_CACHE["data"] is not None and (now_ts - _PEER_STATUS_CACHE["ts"]) < 1.5:
+                return dict(_PEER_STATUS_CACHE["data"])
+
+    result: Dict[str, Any] = {
+        "peer_name": PEER_APP_NAME,
+        "peer_port": PEER_PORT,
+        "peer_online": False,
+        "peer_busy": False,
+        "scan_active": False,
+        "operation": "",
+        "drives": [],
+        "detail": "",
+        "progress": 0,
+        "pid": 0,
+    }
+
+    http_data = query_peer_scan_status(peer_url=peer_url, timeout=0.6)
+    if http_data:
+        result["peer_online"] = True
+        result["pid"] = int(http_data.get("pid") or 0)
+        scan_act = bool(http_data.get("scan_active"))
+        op_act = bool(http_data.get("disk_op_active"))
+        busy = bool(http_data.get("busy")) or scan_act or op_act
+        result["scan_active"] = scan_act
+        result["peer_busy"] = busy
+        if op_act:
+            result["operation"] = str(http_data.get("disk_op_type") or "disk_op")
+            result["drives"] = _normalise_drive_list(http_data.get("disk_op_drives") or [])
+            result["detail"] = str(http_data.get("disk_op_detail") or "")
+            result["progress"] = int(http_data.get("disk_op_progress") or 0)
+        elif scan_act:
+            result["operation"] = "scan"
+            result["drives"] = []
+            result["detail"] = str(http_data.get("scan_status") or "Scanning drives...")
+            result["progress"] = int(http_data.get("scan_progress") or 0)
+
+    lf = _read_peer_lockfile(lock_dir=lock_dir)
+    if lf and lf.get("busy"):
+        result["peer_online"] = True
+        result["peer_busy"] = True
+        result["pid"] = int(lf.get("pid") or result["pid"] or 0)
+        if lf.get("scan_active"):
+            result["scan_active"] = True
+        if not result["operation"]:
+            result["operation"] = str(lf.get("operation") or "disk_op")
+        if not result["drives"]:
+            result["drives"] = _normalise_drive_list(lf.get("drives") or [])
+        if not result["detail"]:
+            result["detail"] = str(lf.get("detail") or "")
+        if not result["progress"]:
+            result["progress"] = int(lf.get("progress") or 0)
+
+    if use_cache and lock_dir is None and peer_url is None:
+        with _PEER_STATUS_CACHE_LOCK:
+            _PEER_STATUS_CACHE["ts"] = time.time()
+            _PEER_STATUS_CACHE["data"] = dict(result)
+    return result
+
+
+def wait_for_peer_drive_idle(
+    target_drives: List[str],
+    on_wait=None,
+    check_cancel=None,
+    peer_url: Optional[str] = None,
+    poll_interval: float = 2.0,
+) -> None:
+    """Yields cleanly before heavy disk I/O if Radarr Companion is busy on any overlapping drive."""
+    cfg = load_config(include_secrets=False)
+    if not bool(cfg.get("wait_for_peer_disk_ops", True)):
+        return
+    wanted = set(_normalise_drive_list(target_drives))
+    logged = False
+    while True:
+        if check_cancel:
+            check_cancel()
+        st = query_peer_disk_status(peer_url=peer_url, use_cache=False)
+        if not st.get("peer_busy"):
+            return
+        peer_drives = set(st.get("drives") or [])
+        overlap = bool(st.get("scan_active")) or (not peer_drives) or (not wanted) or bool(wanted & peer_drives)
+        if not overlap:
+            return
+        op_name = st.get("operation") or "disk operation"
+        drv_txt = f" [{', '.join(sorted(peer_drives))}]" if peer_drives else ""
+        pct = int(st.get("progress") or 0)
+        wait_msg = f"Waiting for {PEER_APP_NAME} ({op_name}{drv_txt} {pct}%) to release drive..."
+        if not logged:
+            LOGGER.info("Disk I/O yielding: %s", wait_msg)
+            logged = True
+        if on_wait:
+            on_wait(wait_msg, st)
+        PEER_WAKE_EVENT.wait(timeout=poll_interval)
+        PEER_WAKE_EVENT.clear()
+
 _WIN_MUTEX_API_READY = False
 if os.name == "nt":
     try:
@@ -737,20 +1088,40 @@ if os.name == "nt":
 
 
 def get_local_scan_status_payload() -> Dict[str, Any]:
-    """Returns a thread-safe snapshot of this app's local disk scan state for peer IPC."""
+    """Returns a thread-safe snapshot of this app's local disk scan and disk-op state for peer IPC."""
     with LOCAL_SCAN_LOCK:
-        return {
-            "app": APP_NAME,
-            "version": APP_VERSION,
-            "pid": os.getpid(),
-            "port": BIND_PORT,
-            "scan_active": bool(LOCAL_SCAN_STATE.get("active")),
-            "waiting_for_peer": bool(LOCAL_SCAN_STATE.get("waiting_for_peer")),
-            "scan_job_id": LOCAL_SCAN_STATE.get("job_id"),
-            "scan_status": str(LOCAL_SCAN_STATE.get("status") or "Idle"),
-            "scan_progress": int(LOCAL_SCAN_STATE.get("progress") or 0),
-            "scan_started_at": float(LOCAL_SCAN_STATE.get("started_at") or 0.0),
-        }
+        scan_active = bool(LOCAL_SCAN_STATE.get("active"))
+        waiting_for_peer = bool(LOCAL_SCAN_STATE.get("waiting_for_peer"))
+        scan_job_id = LOCAL_SCAN_STATE.get("job_id")
+        scan_status = str(LOCAL_SCAN_STATE.get("status") or "Idle")
+        scan_progress = int(LOCAL_SCAN_STATE.get("progress") or 0)
+        scan_started_at = float(LOCAL_SCAN_STATE.get("started_at") or 0.0)
+    with PEER_DISK_OP_LOCK:
+        op_active = bool(PEER_DISK_OP_STATE.get("active"))
+        op_type = str(PEER_DISK_OP_STATE.get("operation") or "")
+        op_drives = list(PEER_DISK_OP_STATE.get("drives") or [])
+        op_detail = str(PEER_DISK_OP_STATE.get("detail") or "")
+        op_progress = int(PEER_DISK_OP_STATE.get("progress") or 0)
+        op_started_at = float(PEER_DISK_OP_STATE.get("started_at") or 0.0)
+    return {
+        "app": APP_NAME,
+        "version": APP_VERSION,
+        "pid": os.getpid(),
+        "port": BIND_PORT,
+        "busy": scan_active or op_active,
+        "scan_active": scan_active,
+        "waiting_for_peer": waiting_for_peer,
+        "scan_job_id": scan_job_id,
+        "scan_status": scan_status,
+        "scan_progress": scan_progress,
+        "scan_started_at": scan_started_at,
+        "disk_op_active": op_active,
+        "disk_op_type": op_type,
+        "disk_op_drives": op_drives,
+        "disk_op_detail": op_detail,
+        "disk_op_progress": op_progress,
+        "disk_op_started_at": op_started_at,
+    }
 
 
 def query_peer_scan_status(peer_url: Optional[str] = None, timeout: float = 0.8) -> Optional[Dict[str, Any]]:
@@ -883,6 +1254,7 @@ def acquire_shared_disk_scan_lock(
                 })
             if waited:
                 LOGGER.info("%s disk scan finished; acquired shared disk scan lock and starting Sonarr Companion scan.", PEER_APP_NAME)
+            _write_self_peer_lockfile()
             notify_peer_scan_event("scan_started", peer_url=peer_url)
             return handle
 
@@ -914,6 +1286,7 @@ def release_shared_disk_scan_lock(handle: Any, peer_url: Optional[str] = None) -
             "started_at": 0.0,
         })
     _release_os_scan_mutex(handle)
+    _write_self_peer_lockfile()
     notify_peer_scan_event("scan_finished", peer_url=peer_url)
 
 
@@ -930,6 +1303,12 @@ def _job_can_retry(job_type: str, details: Dict[str, Any]) -> bool:
         return bool(d.get("paths"))
     if jt == "rescue_stale_season":
         return bool(isinstance(d.get("item"), dict) and d["item"].get("path"))
+    if jt == "reconcile_unimported_series":
+        return bool(isinstance(d.get("item"), dict) and d["item"].get("path"))
+    if jt == "repair_episodes":
+        return bool(d.get("items"))
+    if jt == "full_library_maintenance":
+        return True
     if jt in {"series_move", "routing_move"}:
         return bool(d.get("series_id") is not None and d.get("target_root"))
     if jt == "bulk_delete_series":
@@ -1132,11 +1511,35 @@ def retry_job(job_id: str) -> Dict[str, Any]:
     elif jt == "rescue_stale_season":
         item = dict(details.get("item") or {})
         prune_after = bool(details.get("prune_after", True))
+        resolve_duplicates = bool(details.get("resolve_duplicates", True))
         new_jid = submit_job(
             "rescue_stale_season",
             label,
-            lambda j, it=item, pa=prune_after: _run_rescue_stale_season(j, it, pa),
-            {"stale_id": details.get("stale_id", ""), "prune_after": prune_after, "item": item},
+            lambda j, it=item, pa=prune_after, rd=resolve_duplicates: _run_rescue_stale_season(j, it, pa, rd),
+            {"stale_id": details.get("stale_id", ""), "prune_after": prune_after, "resolve_duplicates": resolve_duplicates, "item": item},
+        )
+    elif jt == "reconcile_unimported_series":
+        item = dict(details.get("item") or {})
+        new_jid = submit_job(
+            "reconcile_unimported_series",
+            label,
+            lambda j, it=item: _run_reconcile_unimported_series(j, it),
+            {"unimported_id": details.get("unimported_id", ""), "item": item},
+        )
+    elif jt == "repair_episodes":
+        items = list(details.get("items") or [])
+        new_jid = submit_job(
+            "repair_episodes",
+            label,
+            lambda j, its=items: _run_repair_episodes(j, its),
+            {"items": items},
+        )
+    elif jt == "full_library_maintenance":
+        new_jid = submit_job(
+            "full_library_maintenance",
+            label,
+            lambda j: _run_full_library_maintenance(j),
+            {},
         )
     elif jt in {"series_move", "routing_move"}:
         sid = int(details["series_id"])
@@ -1482,11 +1885,62 @@ def get_series_episodes(series_id: int) -> List[Dict[str, Any]]:
         return []
 
 
-def trigger_sonarr_rescan(series_id: int) -> None:
+def trigger_sonarr_rescan(series_id: int) -> Optional[int]:
     try:
-        sonarr_request("/api/v3/command", method="POST", payload={"name": "RescanSeries", "seriesId": int(series_id)})
+        res = sonarr_request("/api/v3/command", method="POST", payload={"name": "RescanSeries", "seriesId": int(series_id)})
+        if isinstance(res, dict) and res.get("id") is not None:
+            return int(res["id"])
     except Exception:
         pass
+    return None
+
+
+def _sonarr_wait_and_rename_worker(series_id: int, cmd_id: int, wait_timeout: float = 25.0) -> None:
+    deadline = time.time() + max(5.0, float(wait_timeout))
+    completed = False
+    while time.time() < deadline and not _SHUTDOWN_EVENT.is_set():
+        try:
+            st = sonarr_request(f"/api/v3/command/{int(cmd_id)}")
+            status_val = str((st or {}).get("status") or "").lower()
+            if status_val == "completed":
+                completed = True
+                break
+            if status_val in {"failed", "aborted", "cancelled"}:
+                return
+        except Exception:
+            return
+        _SHUTDOWN_EVENT.wait(1.0)
+    if not completed or _SHUTDOWN_EVENT.is_set():
+        return
+    try:
+        renames = sonarr_request(f"/api/v3/rename?seriesId={int(series_id)}") or []
+        file_ids = [
+            int(r["episodeFileId"])
+            for r in renames
+            if isinstance(r, dict) and r.get("episodeFileId") is not None
+        ]
+        if file_ids:
+            sonarr_request(
+                "/api/v3/command",
+                method="POST",
+                payload={"name": "RenameFiles", "seriesId": int(series_id), "files": file_ids},
+            )
+            LOGGER.info("Triggered Sonarr RenameFiles for series %d (%d file(s)).", int(series_id), len(file_ids))
+    except Exception as exc:
+        LOGGER.warning("Sonarr RenameFiles after rescan failed for series %d: %s", int(series_id), exc)
+
+
+def trigger_sonarr_rescan_and_rename(series_id: int, wait_timeout: float = 25.0) -> None:
+    """Triggers Sonarr RescanSeries, then invokes RenameFiles if Sonarr's renameEpisodes setting is enabled."""
+    cmd_id = trigger_sonarr_rescan(int(series_id))
+    naming = _SONARR_CACHE.get("naming") or {}
+    if cmd_id and bool(naming.get("renameEpisodes", False)):
+        threading.Thread(
+            target=_sonarr_wait_and_rename_worker,
+            args=(int(series_id), int(cmd_id), wait_timeout),
+            name=f"sc_rename_{int(series_id)}",
+            daemon=True,
+        ).start()
 
 
 def format_sonarr_episode_name(
@@ -1495,6 +1949,7 @@ def format_sonarr_episode_name(
     quality_label: str,
     ext: str,
     episode_title: str = "",
+    max_dir_len: int = 0,
 ) -> str:
     naming = _SONARR_CACHE.get("naming") or {}
     title = (series_obj or {}).get("title") or ep_info.get("series_title") or "Unknown Series"
@@ -1521,8 +1976,13 @@ def format_sonarr_episode_name(
         base = base.replace(title, f"{title} ({year})", 1)
 
     clean_stem = sanitise_filename(base)
-    if len(clean_stem) > 160:
-        clean_stem = clean_stem[:160].rstrip(" .-")
+    max_stem = 160
+    if max_dir_len > 0:
+        # Leave headroom below Windows MAX_PATH (260) including separator, extension, and .sc_tmp suffix
+        budget = 236 - max_dir_len - len(ext)
+        max_stem = max(32, min(max_stem, budget))
+    if len(clean_stem) > max_stem:
+        clean_stem = clean_stem[:max_stem].rstrip(" .-")
     return clean_stem + ext.lower()
 
 
@@ -1538,6 +1998,27 @@ def format_season_folder(season_num: Optional[int]) -> str:
     if "{season}" in fmt:
         return sanitise_filename(fmt.replace("{season}", str(int(season_num))))
     return f"Season {int(season_num):02d}"
+
+
+def format_sonarr_series_folder_name(title: str, year: Optional[int] = None, tvdb_id: Optional[int] = None) -> str:
+    """Formats a series folder name using Sonarr's configured seriesFolderFormat."""
+    naming = _SONARR_CACHE.get("naming") or {}
+    fmt = str(naming.get("seriesFolderFormat") or "{Series Title}")
+    clean_t = str(title or "").strip() or "Untitled Series"
+    title_year = f"{clean_t} ({int(year)})" if year else clean_t
+    out = fmt
+    out = out.replace("{Series TitleYear}", title_year)
+    out = out.replace("{Series CleanTitleYear}", title_year)
+    out = out.replace("{Series Title}", clean_t)
+    out = out.replace("{Series CleanTitle}", clean_t)
+    out = out.replace("{Series TitleWithoutYear}", clean_t)
+    out = out.replace("{Series CleanTitleWithoutYear}", clean_t)
+    if tvdb_id is not None:
+        out = out.replace("{TvdbId}", str(int(tvdb_id)))
+    # Strip any remaining unexpanded Sonarr tokens gracefully
+    out = re.sub(r"\{[^}]+\}", "", out)
+    out = re.sub(r"\[\s*\]|\(\s*\)", "", out)
+    return sanitise_filename(out)
 
 
 # ---------------------------------------------------------------------------
@@ -1559,6 +2040,15 @@ RE_CODEC = re.compile(r"\b(av1|hevc|x265|h[\.\s]?265|x264|h[\.\s]?264|avc|vc-?1|
 RE_AUDIO = re.compile(r"\b(atmos|truehd|dts-?hd[\s._\-]?ma|dts-?x|dts|ddp|dd\+|eac3|e-ac-3|ac3|aac|flac|opus|7\.1|5\.1|2\.0)\b", re.IGNORECASE)
 RE_SOURCE = re.compile(r"\b(remux|blu-?ray|bdrip|web-?dl|webrip|hdtv|dvdrip|pdtv|sdtv)\b", re.IGNORECASE)
 RE_GROUP = re.compile(r"-([A-Za-z0-9]{2,20})(?:\[[^\]]+\])?$")
+RE_MANGLED_STEM = re.compile(r"(?:\s+-\s+F[a-z0-9][a-z0-9 ]{5,}|(\[[^\]]+\])\s*\1)", re.IGNORECASE)
+RE_FOLDER_SEASON_TAIL = re.compile(
+    r"(?:[\s._\-]+(?:complete[\s._\-]+)?(?:season[\s._\-]*\d{1,2}|s\d{1,2}(?:[\s._\-]*e\d{1,3})?)(?:\b|[\s._\-\(\[]).*)$",
+    re.IGNORECASE,
+)
+RE_FOLDER_RELEASE_TAIL = re.compile(
+    r"(?:[\s._\-\(\[]+(?:2160p|4k|uhd|1080p|720p|576p|480p|web-?dl|webrip|blu-?ray|bdrip|remux|hdtv|dvdrip|x264|x265|hevc|av1|h[\.\s]?264|h[\.\s]?265|amzn|nf|dsnp|atvp|hmax|complete[\s._\-]+series)(?:\b|[\s._\-\)\]]).*)$",
+    re.IGNORECASE,
+)
 
 
 def normalise_title(t: str) -> str:
@@ -1567,9 +2057,37 @@ def normalise_title(t: str) -> str:
     return t
 
 
+def clean_series_folder_title(folder_name: str) -> Tuple[str, Optional[int]]:
+    """
+    Extracts a clean series title and optional debut year from a folder name.
+    Strips mangled '- F...' suffixes, season-pack suffixes (e.g. 'SUPERGIRL - S03 (2017)'),
+    and release/quality tags. Years that appear AFTER a season indicator (like S03 (2017))
+    are treated as season air-years and omitted so they do not mis-filter the series debut year.
+    """
+    raw = str(folder_name or "").strip()
+    if not raw:
+        return "", None
+    raw = re.sub(r"\s+-\s+F[a-z0-9][a-z0-9 ]{5,}", "", raw, flags=re.IGNORECASE).strip()
+    # Strip season tail first (so a year after S03 like 'SUPERGIRL - S03 (2017)' is discarded)
+    season_stripped = RE_FOLDER_SEASON_TAIL.sub("", raw).strip(" .-_")
+    # Strip release/quality tail
+    rel_stripped = RE_FOLDER_RELEASE_TAIL.sub("", season_stripped).strip(" .-_")
+    # Extract trailing (YYYY) or bare trailing YYYY only from the remaining series title
+    year_val: Optional[int] = None
+    ym = re.search(r"[\s._\-]*\((\d{4})\)\s*$", rel_stripped)
+    if ym:
+        yr_num = int(ym.group(1))
+        if 1950 <= yr_num <= 2035:
+            year_val = yr_num
+            rel_stripped = rel_stripped[: ym.start()].strip(" .-_")
+    cleaned = re.sub(r"[\._]+", " ", rel_stripped)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" -_")
+    return cleaned or raw, year_val
+
+
 def parse_episode_metadata(file_path: str) -> Dict[str, Any]:
     p = pathlib.Path(file_path)
-    stem = p.stem
+    stem = re.sub(r"\s+-\s+F[a-z0-9][a-z0-9 ]{5,}", "", p.stem, flags=re.IGNORECASE).strip() or p.stem
     parent = p.parent.name
     grandparent = p.parent.parent.name if p.parent.parent else ""
 
@@ -1676,18 +2194,64 @@ def match_sonarr_series(file_path: str, ep_meta: Dict[str, Any]) -> Optional[Dic
     return candidates[0] if candidates else None
 
 
+MEDIAINFO_CACHE_LOCK = threading.Lock()
+_MEDIAINFO_MEM_CACHE: Dict[str, Tuple[int, int, Dict[str, Any]]] = {}
+_MEDIAINFO_CACHE_LOADED = False
+
+
+def _ensure_mediainfo_cache_loaded() -> None:
+    global _MEDIAINFO_CACHE_LOADED
+    if _MEDIAINFO_CACHE_LOADED:
+        return
+    with MEDIAINFO_CACHE_LOCK:
+        if _MEDIAINFO_CACHE_LOADED:
+            return
+        try:
+            with DB_LOCK:
+                conn = _get_conn()
+                try:
+                    rows = conn.execute("SELECT path_key, size_bytes, mtime_ns, payload_json FROM mediainfo_cache").fetchall()
+                finally:
+                    conn.close()
+            for r in rows:
+                try:
+                    _MEDIAINFO_MEM_CACHE[str(r["path_key"])] = (
+                        int(r["size_bytes"]),
+                        int(r["mtime_ns"]),
+                        json.loads(r["payload_json"]),
+                    )
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        _MEDIAINFO_CACHE_LOADED = True
+
+
 def inspect_video_quality(
     file_path: str,
     use_mediainfo: bool = True,
     size_bytes: Optional[int] = None,
 ) -> Dict[str, Any]:
     p = pathlib.Path(file_path)
-    if size_bytes is None:
-        try:
-            size_bytes = p.stat().st_size
-        except OSError:
+    io_path = _win_long_path(file_path)
+    mtime_ns = 0
+    try:
+        st = os.stat(io_path)
+        mtime_ns = int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9)))
+        if size_bytes is None:
+            size_bytes = int(st.st_size)
+    except OSError:
+        if size_bytes is None:
             size_bytes = 0
     stem = p.stem
+
+    cache_key = norm_key(file_path)
+    if use_mediainfo and HAS_PYMEDIAINFO and size_bytes > 0 and mtime_ns > 0:
+        _ensure_mediainfo_cache_loaded()
+        with MEDIAINFO_CACHE_LOCK:
+            cached = _MEDIAINFO_MEM_CACHE.get(cache_key)
+        if cached and cached[0] == size_bytes and cached[1] == mtime_ns:
+            return dict(cached[2])
 
     resolution = ""
     height = 0
@@ -1702,7 +2266,7 @@ def inspect_video_quality(
 
     if use_mediainfo and HAS_PYMEDIAINFO and size_bytes > 0:
         try:
-            mi = MediaInfo.parse(str(p))
+            mi = MediaInfo.parse(io_path)
             used_mediainfo = True
             for track in mi.tracks:
                 if track.track_type == "General":
@@ -1831,7 +2395,7 @@ def inspect_video_quality(
         score += min(int(size_bytes / (100 * 1024 * 1024)), 150)
 
     quality_label = " ".join(x for x in [resolution, source, hdr, codec] if x) or "SD"
-    return {
+    result = {
         "score": score,
         "resolution": resolution or "Unknown",
         "source": source,
@@ -1845,6 +2409,31 @@ def inspect_video_quality(
         "quality_label": quality_label,
         "used_mediainfo": used_mediainfo,
     }
+    if use_mediainfo and HAS_PYMEDIAINFO and used_mediainfo and size_bytes > 0 and mtime_ns > 0:
+        with MEDIAINFO_CACHE_LOCK:
+            _MEDIAINFO_MEM_CACHE[cache_key] = (size_bytes, mtime_ns, dict(result))
+        try:
+            with DB_LOCK:
+                conn = _get_conn()
+                try:
+                    conn.execute(
+                        """
+                        INSERT INTO mediainfo_cache (path_key, size_bytes, mtime_ns, payload_json, updated_at)
+                        VALUES (?, ?, ?, ?, ?)
+                        ON CONFLICT(path_key) DO UPDATE SET
+                            size_bytes=excluded.size_bytes,
+                            mtime_ns=excluded.mtime_ns,
+                            payload_json=excluded.payload_json,
+                            updated_at=excluded.updated_at
+                        """,
+                        (cache_key, size_bytes, mtime_ns, json.dumps(result), utc_now_iso()),
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
+        except Exception:
+            pass
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -2263,6 +2852,17 @@ def _copy_file_rf_sidecar(
                 if copied > state["last_copied"]:
                     state["last_copied"] = copied
                     state["last_progress_ts"] = time.time()
+                io_mode = str(evt.get("io_mode") or "buffered").strip().lower()
+                io_tag = (
+                    "[Rust Direct I/O]" if io_mode == "direct_io"
+                    else ("[Rust 64MB Burst]" if io_mode == "same_disk_burst" else "[Rust rf_copy]")
+                )
+                pct = int(evt.get("pct") or 0)
+                spd = float(evt.get("speed_mbs") or 0.0)
+                update_peer_disk_op(
+                    detail=f"Copying {io_tag} {os.path.basename(src_path)} ({spd:.1f} MB/s — {pct}%)",
+                    progress=pct,
+                )
                 if progress_cb:
                     progress_cb(min(copied, total_bytes), total_bytes)
         proc.wait(timeout=10)
@@ -2456,6 +3056,74 @@ def _verify_files_byte_equal(src_path: str, dst_path: str, cancel_check=None) ->
     return h_src.digest() == h_dst.digest()
 
 
+def copy_file_with_progress(
+    src: str,
+    dst: str,
+    total_bytes: Optional[int] = None,
+    progress_cb=None,
+    cancel_check=None,
+) -> bool:
+    """
+    Unified cross-drive copy engine with peer drive coordination:
+    rf_copy.exe (Adaptive Direct I/O / 64MB Burst / Buffered) -> Native Win32 CopyFileExW -> 8 MiB Python fallback.
+    Returns True if rf_copy.exe sidecar was used (and already verified if verify_copied_files is set).
+    """
+    src = norm_path(src)
+    dst = norm_path(dst)
+    src_size = os.path.getsize(src) if total_bytes is None else int(total_bytes)
+    cfg = load_config(include_secrets=False)
+    engine = str(cfg.get("copy_engine") or "rf_copy").strip().lower()
+    if engine not in {"rf_copy", "fast_win32", "python"}:
+        engine = "rf_copy"
+    speed_limit = max(0, int(cfg.get("copy_speed_limit_mbs") or 0))
+    verify_files = bool(cfg.get("verify_copied_files", False))
+
+    target_drives = _normalise_drive_list([src, dst])
+    wait_for_peer_drive_idle(target_drives, check_cancel=cancel_check)
+
+    used_rf_sidecar = False
+    with track_peer_disk_op("copy", target_drives, f"Copying {os.path.basename(src)}"):
+        if os.name == "nt" and engine == "rf_copy":
+            rf_exe = resolve_rf_copy_executable()
+            if rf_exe:
+                try:
+                    _copy_file_rf_sidecar(
+                        rf_exe, src, dst, src_size,
+                        progress_cb=progress_cb, cancel_check=cancel_check,
+                        speed_limit_mbs=speed_limit, verify=verify_files, stall_timeout=60.0,
+                    )
+                    used_rf_sidecar = True
+                except (JobCancelledError, TimeoutError):
+                    raise
+                except Exception as exc:
+                    LOGGER.warning("Rust rf_copy.exe fallback to Fast Win32 for %s: %s", os.path.basename(src), exc)
+
+        if not used_rf_sidecar:
+            if os.name == "nt" and engine in {"rf_copy", "fast_win32"}:
+                try:
+                    _copy_file_win32_fast(
+                        src, dst, src_size,
+                        progress_cb=progress_cb, cancel_check=cancel_check,
+                        speed_limit_mbs=speed_limit, stall_timeout=60.0,
+                    )
+                except (JobCancelledError, TimeoutError):
+                    raise
+                except Exception as exc:
+                    LOGGER.warning("Fast Win32 copy fallback to Python chunked copy for %s: %s", os.path.basename(src), exc)
+                    _copy_file_python_chunked(
+                        src, dst, src_size,
+                        progress_cb=progress_cb, cancel_check=cancel_check,
+                        speed_limit_mbs=speed_limit,
+                    )
+            else:
+                _copy_file_python_chunked(
+                    src, dst, src_size,
+                    progress_cb=progress_cb, cancel_check=cancel_check,
+                    speed_limit_mbs=speed_limit,
+                )
+    return used_rf_sidecar
+
+
 def safe_move_file(
     src: str,
     dst: str,
@@ -2466,85 +3134,51 @@ def safe_move_file(
     dst = norm_path(dst)
     if norm_key(src) == norm_key(dst):
         return dst
-    if not os.path.exists(src):
+    src_io = _win_long_path(src)
+    dst_io = _win_long_path(dst)
+    if not os.path.exists(src_io):
         raise FileNotFoundError(f"Source file not found: {src}")
     if cancel_check:
         cancel_check()
 
     dst_dir = os.path.dirname(dst)
-    os.makedirs(dst_dir, exist_ok=True)
-    src_size = os.path.getsize(src)
+    os.makedirs(_win_long_path(dst_dir), exist_ok=True)
+    src_size = os.path.getsize(src_io)
     tmp_dst = dst + ".sc_tmp"
+    tmp_dst_io = _win_long_path(tmp_dst)
     cfg = load_config(include_secrets=False)
-    engine = str(cfg.get("copy_engine") or "rf_copy").strip().lower()
-    if engine not in {"rf_copy", "fast_win32", "python"}:
-        engine = "rf_copy"
-    speed_limit = max(0, int(cfg.get("copy_speed_limit_mbs") or 0))
     verify_files = bool(cfg.get("verify_copied_files", False))
 
     with track_active_transfer([src, dst, tmp_dst]):
         if same_drive(src, dst):
-            os.replace(src, dst)
+            os.replace(src_io, dst_io)
             if progress_cb:
                 progress_cb(src_size, src_size)
+            enqueue_post_move_contig(dst)
             return dst
 
         try:
-            used_rf_sidecar = False
-            if os.name == "nt" and engine == "rf_copy":
-                rf_exe = resolve_rf_copy_executable()
-                if rf_exe:
-                    try:
-                        _copy_file_rf_sidecar(
-                            rf_exe, src, tmp_dst, src_size,
-                            progress_cb=progress_cb, cancel_check=cancel_check,
-                            speed_limit_mbs=speed_limit, verify=verify_files, stall_timeout=60.0,
-                        )
-                        used_rf_sidecar = True
-                    except (JobCancelledError, TimeoutError):
-                        raise
-                    except Exception as exc:
-                        LOGGER.warning("Rust rf_copy.exe fallback to Fast Win32 for %s: %s", os.path.basename(src), exc)
+            used_rf_sidecar = copy_file_with_progress(
+                src_io, tmp_dst_io, total_bytes=src_size,
+                progress_cb=progress_cb, cancel_check=cancel_check,
+            )
 
-            if not used_rf_sidecar:
-                if os.name == "nt" and engine in {"rf_copy", "fast_win32"}:
-                    try:
-                        _copy_file_win32_fast(
-                            src, tmp_dst, src_size,
-                            progress_cb=progress_cb, cancel_check=cancel_check,
-                            speed_limit_mbs=speed_limit, stall_timeout=60.0,
-                        )
-                    except (JobCancelledError, TimeoutError):
-                        raise
-                    except Exception as exc:
-                        LOGGER.warning("Fast Win32 copy fallback to Python chunked copy for %s: %s", os.path.basename(src), exc)
-                        _copy_file_python_chunked(
-                            src, tmp_dst, src_size,
-                            progress_cb=progress_cb, cancel_check=cancel_check,
-                            speed_limit_mbs=speed_limit,
-                        )
-                else:
-                    _copy_file_python_chunked(
-                        src, tmp_dst, src_size,
-                        progress_cb=progress_cb, cancel_check=cancel_check,
-                        speed_limit_mbs=speed_limit,
-                    )
-
-            tmp_size = os.path.getsize(tmp_dst)
+            tmp_size = os.path.getsize(tmp_dst_io)
             if tmp_size != src_size:
                 raise IOError(f"Size verification failed: expected {src_size} B, got {tmp_size} B.")
 
             if verify_files and not used_rf_sidecar:
-                if not _verify_files_byte_equal(src, tmp_dst, cancel_check=cancel_check):
+                if not _verify_files_byte_equal(src_io, tmp_dst_io, cancel_check=cancel_check):
                     raise IOError(f"End-to-end SHA-256 verification failed for {os.path.basename(src)}.")
 
-            os.replace(tmp_dst, dst)
-            os.remove(src)
+            os.replace(tmp_dst_io, dst_io)
+            os.remove(src_io)
+            enqueue_post_move_contig(dst)
             return dst
         except Exception:
-            if os.path.exists(tmp_dst):
+            if os.path.exists(tmp_dst_io):
                 try:
-                    os.remove(tmp_dst)
+                    os.remove(tmp_dst_io)
                 except OSError:
                     pass
             raise
@@ -2609,40 +3243,205 @@ def quarantine_path(target_path: str, reason: str = "Quarantined") -> Dict[str, 
     return {"id": qid, "original_path": target_path, "quarantine_path": q_dest, "size_bytes": size_bytes}
 
 
+def _get_sonarr_quarantine_roots() -> List[str]:
+    """Return existing _SonarrCompanion_Quarantine root folders across online configured drives and BASE_DIR."""
+    cfg = load_config(include_secrets=False)
+    candidate_drives: List[str] = []
+    seen_keys: Set[str] = set()
+    all_cfg_paths = (
+        list(cfg.get("library_folders") or [])
+        + list(cfg.get("intake_folders") or [])
+        + ([cfg["default_staging_folder"]] if cfg.get("default_staging_folder") else [])
+    )
+    for p in all_cfg_paths:
+        drv = drive_root(str(p))
+        if drv:
+            q_dir = norm_path(os.path.join(drv, "_SonarrCompanion_Quarantine"))
+            qk = norm_key(q_dir)
+            if qk not in seen_keys:
+                seen_keys.add(qk)
+                candidate_drives.append(q_dir)
+    base_q = norm_path(os.path.join(str(BASE_DIR), "_SonarrCompanion_Quarantine"))
+    if norm_key(base_q) not in seen_keys:
+        seen_keys.add(norm_key(base_q))
+        candidate_drives.append(base_q)
+    return [q for q in candidate_drives if os.path.isdir(_win_long_path(q))]
+
+
+def _is_safe_quarantine_target(path: str) -> bool:
+    """Ensure a file/folder deletion target sits strictly inside a _SonarrCompanion_Quarantine directory."""
+    if not path or path == "Windows Recycle Bin":
+        return False
+    norm = norm_path(path)
+    parts = [seg.lower() for seg in re.split(r"[\\/]+", norm) if seg]
+    if "_sonarrcompanion_quarantine" not in parts:
+        return False
+    # Never delete the _SonarrCompanion_Quarantine directory itself via item purge
+    if parts and parts[-1] == "_sonarrcompanion_quarantine":
+        return False
+    return True
+
+
+def _measure_path_bytes(target: str) -> int:
+    lp = _win_long_path(target)
+    try:
+        if os.path.isdir(lp):
+            total = 0
+            for root, _, files in os.walk(lp):
+                for fn in files:
+                    try:
+                        total += os.path.getsize(os.path.join(root, fn))
+                    except OSError:
+                        pass
+            return total
+        return os.path.getsize(lp)
+    except OSError:
+        return 0
+
+
 def list_quarantine_items() -> List[Dict[str, Any]]:
+    tracked_keys: Set[str] = set()
+    items: List[Dict[str, Any]] = []
     with DB_LOCK:
         conn = _get_conn()
         try:
-            rows = conn.execute("SELECT * FROM quarantine_log ORDER BY created_at DESC LIMIT 300").fetchall()
-            items = []
+            rows = conn.execute("SELECT * FROM quarantine_log ORDER BY created_at DESC").fetchall()
             for r in rows:
                 d = dict(r)
-                qp = d["quarantine_path"]
-                d["exists_on_disk"] = bool(qp and qp != "Windows Recycle Bin" and os.path.exists(qp))
+                qp = str(d.get("quarantine_path") or "")
+                exists = bool(qp and qp != "Windows Recycle Bin" and os.path.exists(_win_long_path(qp)))
+                d["exists_on_disk"] = exists
+                if qp and qp != "Windows Recycle Bin":
+                    tracked_keys.add(norm_key(qp))
                 items.append(d)
-            return items
         finally:
             conn.close()
 
+    # Discover any untracked orphaned files/folders inside _SonarrCompanion_Quarantine roots
+    for q_root in _get_sonarr_quarantine_roots():
+        try:
+            entries = sorted(os.listdir(_win_long_path(q_root)))
+        except OSError:
+            continue
+        for name in entries:
+            full_p = norm_path(os.path.join(q_root, name))
+            fk = norm_key(full_p)
+            if fk in tracked_keys:
+                continue
+            # Also skip if any tracked path is inside this folder
+            if any(tk.startswith(fk + "\\") for tk in tracked_keys):
+                continue
+            sz = _measure_path_bytes(full_p)
+            try:
+                mt = datetime.datetime.fromtimestamp(
+                    os.path.getmtime(_win_long_path(full_p)), tz=datetime.timezone.utc
+                ).strftime("%Y-%m-%dT%H:%M:%SZ")
+            except OSError:
+                mt = ""
+            items.append(
+                {
+                    "id": f"disk:{full_p}",
+                    "original_path": name,
+                    "quarantine_path": full_p,
+                    "size_bytes": sz,
+                    "reason": "Untracked item in _SonarrCompanion_Quarantine",
+                    "created_at": mt,
+                    "exists_on_disk": True,
+                }
+            )
+    return items
+
+
+def get_quarantine_overview() -> Dict[str, Any]:
+    items = list_quarantine_items()
+    disk_count = sum(1 for it in items if it.get("exists_on_disk"))
+    stale_log_count = len(items) - disk_count
+    total_bytes = sum(int(it.get("size_bytes") or 0) for it in items if it.get("exists_on_disk"))
+    return {
+        "items": items,
+        "total_count": len(items),
+        "disk_count": disk_count,
+        "stale_log_count": stale_log_count,
+        "total_bytes": total_bytes,
+        "quarantine_mode": load_config(include_secrets=False).get("quarantine_mode", "recycle_bin"),
+    }
+
 
 def purge_quarantine_item(qid: str) -> Dict[str, Any]:
+    if qid.startswith("disk:"):
+        qp = norm_path(qid[5:])
+        if not _is_safe_quarantine_target(qp):
+            raise ValueError("Refused to delete path outside _SonarrCompanion_Quarantine.")
+        lp = _win_long_path(qp)
+        freed = _measure_path_bytes(qp) if os.path.exists(lp) else 0
+        if os.path.exists(lp):
+            if os.path.isdir(lp):
+                shutil.rmtree(lp)
+            else:
+                os.remove(lp)
+        return {"purged": qid, "freed_bytes": freed}
+
     with DB_LOCK:
         conn = _get_conn()
         try:
             row = conn.execute("SELECT * FROM quarantine_log WHERE id=?", (qid,)).fetchone()
             if not row:
                 raise ValueError("Quarantine record not found.")
-            qp = row["quarantine_path"]
-            if qp and qp != "Windows Recycle Bin" and os.path.exists(qp):
-                if os.path.isdir(qp):
-                    shutil.rmtree(qp)
+            qp = str(row["quarantine_path"] or "")
+            freed = 0
+            if qp and qp != "Windows Recycle Bin" and os.path.exists(_win_long_path(qp)):
+                if not _is_safe_quarantine_target(qp):
+                    raise ValueError("Refused to delete path outside _SonarrCompanion_Quarantine.")
+                freed = _measure_path_bytes(qp)
+                lp = _win_long_path(qp)
+                if os.path.isdir(lp):
+                    shutil.rmtree(lp)
                 else:
-                    os.remove(qp)
+                    os.remove(lp)
             conn.execute("DELETE FROM quarantine_log WHERE id=?", (qid,))
             conn.commit()
-            return {"purged": qid}
+            return {"purged": qid, "freed_bytes": freed}
         finally:
             conn.close()
+
+
+def purge_all_quarantine_items(clean_missing_only: bool = False) -> Dict[str, Any]:
+    """Purge all quarantined files & log entries, or clean only Recycle Bin / missing log records."""
+    if clean_missing_only:
+        removed_ids: List[str] = []
+        with DB_LOCK:
+            conn = _get_conn()
+            try:
+                rows = conn.execute("SELECT id, quarantine_path FROM quarantine_log").fetchall()
+                for r in rows:
+                    qp = str(r["quarantine_path"] or "")
+                    if not qp or qp == "Windows Recycle Bin" or not os.path.exists(_win_long_path(qp)):
+                        removed_ids.append(str(r["id"]))
+                for rid in removed_ids:
+                    conn.execute("DELETE FROM quarantine_log WHERE id=?", (rid,))
+                conn.commit()
+            finally:
+                conn.close()
+        LOGGER.info("Cleaned %d stale / Recycle Bin record(s) from quarantine_log.", len(removed_ids))
+        return {"purged": len(removed_ids), "freed_bytes": 0, "clean_missing_only": True, "failed": []}
+
+    items = list_quarantine_items()
+    purged_count = 0
+    freed_bytes = 0
+    failed: List[str] = []
+    for it in items:
+        qid = str(it.get("id") or "")
+        if not qid:
+            continue
+        try:
+            res = purge_quarantine_item(qid)
+            purged_count += 1
+            freed_bytes += int(res.get("freed_bytes") or 0)
+        except Exception as exc:
+            failed.append(f"{it.get('original_path') or qid}: {exc}")
+            LOGGER.warning("Failed to purge quarantine item %s: %s", qid, exc)
+    LOGGER.info("Purged %d quarantine item(s) (%d bytes freed, %d failed).", purged_count, freed_bytes, len(failed))
+    return {"purged": purged_count, "freed_bytes": freed_bytes, "clean_missing_only": False, "failed": failed}
 
 
 def restore_quarantine_item(qid: str) -> Dict[str, Any]:
@@ -2663,6 +3462,53 @@ def restore_quarantine_item(qid: str) -> Dict[str, Any]:
             return {"restored": orig}
         finally:
             conn.close()
+
+
+def purge_expired_quarantine_items(days: Optional[int] = None) -> Dict[str, Any]:
+    """Purges quarantine_log entries older than N days when quarantine_retention_days > 0."""
+    if days is None:
+        try:
+            days = int(load_config(include_secrets=False).get("quarantine_retention_days") or 0)
+        except Exception:
+            days = 0
+    days = max(0, int(days))
+    if days <= 0:
+        return {"purged": 0, "retention_days": 0}
+
+    cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=days)
+    expired_ids: List[str] = []
+    with DB_LOCK:
+        conn = _get_conn()
+        try:
+            rows = conn.execute("SELECT id, created_at FROM quarantine_log").fetchall()
+        finally:
+            conn.close()
+    for r in rows:
+        raw_ts = str(r["created_at"] or "").strip()
+        if not raw_ts:
+            continue
+        try:
+            dt = datetime.datetime.strptime(raw_ts, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+        except ValueError:
+            try:
+                dt = datetime.datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=datetime.timezone.utc)
+            except ValueError:
+                continue
+        if dt < cutoff:
+            expired_ids.append(str(r["id"]))
+
+    purged = 0
+    for qid in expired_ids:
+        try:
+            purge_quarantine_item(qid)
+            purged += 1
+        except Exception:
+            pass
+    if purged > 0:
+        LOGGER.info("Quarantine retention purged %d expired item(s) older than %d day(s).", purged, days)
+    return {"purged": purged, "retention_days": days}
 
 
 # ---------------------------------------------------------------------------
@@ -2927,6 +3773,8 @@ def _retry_worker_loop() -> None:
             cfg = load_config(include_secrets=False)
             if cfg.get("job_hung_auto_purge", True):
                 purge_hung_jobs()
+            if int(cfg.get("quarantine_retention_days") or 0) > 0:
+                purge_expired_quarantine_items(int(cfg.get("quarantine_retention_days") or 0))
         except Exception:
             pass
 
@@ -3254,8 +4102,10 @@ def run_full_scan(job_id: Optional[str] = None) -> Dict[str, Any]:
 
     episode_groups: Dict[str, List[Dict[str, Any]]] = {}
     stranded_items: List[Dict[str, Any]] = []
+    unimported_series: List[Dict[str, Any]] = []
     empty_folders: List[Dict[str, Any]] = []
     stale_season_folders: List[Dict[str, Any]] = []
+    malformed_episodes: List[Dict[str, Any]] = []
     video_count = 0
 
     def _scan_root(root_dir: str, role: str) -> None:
@@ -3424,9 +4274,7 @@ def run_full_scan(job_id: Optional[str] = None) -> Dict[str, Any]:
     intake_buckets: Dict[str, List[Dict[str, Any]]] = {}
     for items in episode_groups.values():
         for it in items:
-            if it["role"] not in {"intake", "staging"}:
-                continue
-            if it["role"] == "staging" and it["series_id"] is not None:
+            if it["role"] != "intake":
                 continue
             if norm_key(it["path"]) in duplicate_paths:
                 continue
@@ -3442,12 +4290,24 @@ def run_full_scan(job_id: Optional[str] = None) -> Dict[str, Any]:
             bucket_key = norm_key(it["path"]) if is_top_level else norm_key(parent_dir)
             intake_buckets.setdefault(bucket_key, []).append(it)
 
+    intake_root_keys = {norm_key(p) for p in intake_folders if p}
+    lib_root_keys = {norm_key(p) for p in lib_folders if p}
+    staging_is_intake = bool(staging_folder) and (
+        norm_key(staging_folder) in intake_root_keys
+        or any(norm_key(staging_folder).startswith(ik + "\\") for ik in intake_root_keys)
+    )
+    available_dest_roots: List[str] = [norm_path(p) for p in lib_folders if p]
+    if staging_folder and not staging_is_intake and norm_key(staging_folder) not in lib_root_keys:
+        available_dest_roots.append(staging_folder)
+
     for bkey, files in intake_buckets.items():
         first = files[0]
         is_pack = len(files) > 1
         total_bytes = sum(f["size_bytes"] for f in files)
         series_id = first["series_id"]
         series_path = first["series_path"]
+        clean_title, clean_year = clean_series_folder_title(first["series_title"])
+        suggested_year = clean_year or first["ep_meta"].get("year")
         # Check if series root is ignored
         dest_root_ignored = any(
             norm_key(series_path).startswith(ik + "\\") or norm_key(series_path) == ik
@@ -3457,10 +4317,14 @@ def run_full_scan(job_id: Optional[str] = None) -> Dict[str, Any]:
         if series_path and not dest_root_ignored:
             dest_series_dir = series_path
             route_mode = "sonarr_series"
-        elif staging_folder:
-            yr = f" ({first['ep_meta']['year']})" if first["ep_meta"].get("year") else ""
-            dest_series_dir = norm_path(os.path.join(staging_folder, sanitise_filename(f"{first['series_title']}{yr}")))
+        elif staging_folder and not staging_is_intake:
+            yr = f" ({clean_year})" if clean_year else ""
+            dest_series_dir = norm_path(os.path.join(staging_folder, sanitise_filename(f"{clean_title}{yr}")))
             route_mode = "staging"
+        elif available_dest_roots:
+            yr = f" ({clean_year})" if clean_year else ""
+            dest_series_dir = norm_path(os.path.join(available_dest_roots[0], sanitise_filename(f"{clean_title}{yr}")))
+            route_mode = "library_pick"
         else:
             dest_series_dir = ""
             route_mode = "unconfigured"
@@ -3470,6 +4334,8 @@ def run_full_scan(job_id: Optional[str] = None) -> Dict[str, Any]:
                 "id": uuid.uuid5(uuid.NAMESPACE_DNS, bkey).hex[:12],
                 "kind": "season_pack" if is_pack else "episode",
                 "title": first["series_title"],
+                "clean_title": clean_title,
+                "suggested_year": suggested_year,
                 "episode_summary": f"{len(files)} episodes" if is_pack else first["ep_meta"]["key"],
                 "series_id": series_id,
                 "source_dir": norm_path(os.path.dirname(first["path"])),
@@ -3477,6 +4343,7 @@ def run_full_scan(job_id: Optional[str] = None) -> Dict[str, Any]:
                 "files": files,
                 "total_bytes": total_bytes,
                 "dest_series_dir": dest_series_dir,
+                "available_roots": list(available_dest_roots),
                 "route_mode": route_mode,
                 "any_seeding": any(f["seeding"] for f in files),
                 "any_locked": any(f["locked"] for f in files),
@@ -3484,8 +4351,13 @@ def run_full_scan(job_id: Optional[str] = None) -> Dict[str, Any]:
         )
     stranded_items.sort(key=lambda s: s["title"].lower())
 
-    # 3. Empty / No-Video Series & Season Folder Detection + Stale Season Folder Audit
-    for lf in lib_folders:
+    # 3. Empty / No-Video Series & Season Folder Detection, Unimported Root Series, Redundant Season & Malformed Episode Audit
+    _re_season_like = re.compile(r"^(?:season[\s._-]*\d+|s\d{1,3}|specials?)(?:\b|[\s._(\[-])", re.IGNORECASE)
+    inspect_roots: List[str] = list(lib_folders)
+    if staging_folder and not staging_is_intake and norm_key(staging_folder) not in lib_root_keys:
+        inspect_roots.append(staging_folder)
+
+    for lf in inspect_roots:
         if not os.path.isdir(lf):
             continue
         try:
@@ -3499,40 +4371,62 @@ def run_full_scan(job_id: Optional[str] = None) -> Dict[str, Any]:
             is_tracked_series = series_obj is not None
             expected_lower: Set[str] = set()
             expected_display: List[str] = []
-            real_season_ep_keys: Set[str] = set()
+            real_season_ep_paths: Dict[str, str] = {}
             if is_tracked_series and series_obj is not None:
                 expected_lower, expected_display = _expected_sonarr_season_folders(series_obj)
-                # Pre-index episode keys already present in real/expected Sonarr season folders
-                try:
-                    for sub_entry in os.scandir(cpath):
-                        if sub_entry.is_dir(follow_symlinks=False) and sub_entry.name.lower() in expected_lower:
-                            for rroot, _, rfns in os.walk(sub_entry.path):
-                                for rfn in rfns:
-                                    rfp = norm_path(os.path.join(rroot, rfn))
-                                    if os.path.splitext(rfn)[1].lower() in VIDEO_EXTENSIONS and not is_sample_video_file(rfp):
-                                        real_season_ep_keys.add(parse_episode_metadata(rfp)["key"])
-                except OSError:
-                    pass
+            else:
+                # For untracked folders, still derive Sonarr's canonical season folder naming for seasons 0..50
+                for snum in range(0, 51):
+                    sf = format_season_folder(snum)
+                    expected_lower.add(sf.lower())
+                    if snum <= 3:
+                        expected_display.append(sf)
+            expected_hint = ", ".join(expected_display[:5]) + ("..." if len(expected_display) > 5 else "")
+
+            # Pre-index episode keys & paths already present directly inside canonical Sonarr season folders
+            try:
+                for sub_entry in os.scandir(cpath):
+                    if sub_entry.is_dir(follow_symlinks=False) and sub_entry.name.lower() in expected_lower:
+                        for f_entry in os.scandir(sub_entry.path):
+                            if f_entry.is_file(follow_symlinks=False):
+                                rfp = norm_path(f_entry.path)
+                                if os.path.splitext(f_entry.name)[1].lower() in VIDEO_EXTENSIONS and not is_sample_video_file(rfp):
+                                    ep_k = parse_episode_metadata(rfp)["key"]
+                                    real_season_ep_paths.setdefault(ep_k, rfp)
+            except OSError:
+                pass
 
             has_video = False
+            child_video_paths: List[str] = []
+            child_video_bytes = 0
             leftover_files: List[str] = []
             season_empty: List[Dict[str, Any]] = []
+            loose_root_videos: List[str] = []
+            stale_claimed_paths: Set[str] = set()
 
             for root, _, fns in os.walk(cpath):
                 dir_has_video = False
                 dir_leftovers: List[str] = []
+                is_series_root_dir = norm_key(root) == ckey
                 for fn in fns:
                     fp = norm_path(os.path.join(root, fn))
                     ext = os.path.splitext(fn)[1].lower()
                     if ext in VIDEO_EXTENSIONS and not is_sample_video_file(fp):
                         has_video = True
                         dir_has_video = True
+                        child_video_paths.append(fp)
+                        if is_series_root_dir:
+                            loose_root_videos.append(fp)
+                        try:
+                            child_video_bytes += os.path.getsize(_win_long_path(fp))
+                        except OSError:
+                            pass
                     else:
                         leftover_files.append(fp)
                         dir_leftovers.append(fp)
 
                 # Inspect immediate subfolders of the series folder
-                if norm_key(root) != ckey and norm_key(os.path.dirname(root)) == ckey:
+                if not is_series_root_dir and norm_key(os.path.dirname(root)) == ckey:
                     sub_name = os.path.basename(root)
                     sub_vid_count = 0
                     sub_leftover_count = 0
@@ -3544,8 +4438,11 @@ def run_full_scan(job_id: Optional[str] = None) -> Dict[str, Any]:
                             else:
                                 sub_leftover_count += 1
 
-                    is_stale_name = is_tracked_series and (sub_name.lower() not in expected_lower)
-                    expected_hint = ", ".join(expected_display[:5]) + ("..." if len(expected_display) > 5 else "")
+                    # Flag any non-canonical subfolder inside a tracked series, OR any season-like redundant folder (e.g. S01 vs Season 01)
+                    is_stale_name = (
+                        (is_tracked_series and (sub_name.lower() not in expected_lower))
+                        or ((not is_tracked_series) and bool(_re_season_like.match(sub_name)) and (sub_name.lower() not in expected_lower))
+                    )
 
                     if sub_vid_count == 0:
                         if is_stale_name:
@@ -3578,51 +4475,219 @@ def run_full_scan(job_id: Optional[str] = None) -> Dict[str, Any]:
                             )
                     elif is_stale_name:
                         missing_eps: List[Dict[str, Any]] = []
-                        dup_ep_count = 0
+                        dup_eps: List[Dict[str, Any]] = []
                         for sroot, _, sfns in os.walk(root):
                             for sfn in sfns:
                                 sfp = norm_path(os.path.join(sroot, sfn))
                                 ext = os.path.splitext(sfn)[1].lower()
                                 if ext not in VIDEO_EXTENSIONS or is_sample_video_file(sfp):
                                     continue
+                                stale_claimed_paths.add(norm_key(sfp))
                                 ep_meta = parse_episode_metadata(sfp)
-                                if ep_meta["key"] in real_season_ep_keys:
-                                    dup_ep_count += 1
+                                qual = inspect_video_quality(sfp, use_mediainfo=False)
+                                t_season = format_season_folder(ep_meta.get("season"))
+                                t_season_dir = norm_path(os.path.join(cpath, t_season))
+                                t_name = format_sonarr_episode_name(series_obj, ep_meta, qual["quality_label"], ext, max_dir_len=len(t_season_dir))
+                                t_path = norm_path(os.path.join(t_season_dir, t_name))
+                                try:
+                                    sz = os.path.getsize(_win_long_path(sfp))
+                                except OSError:
+                                    sz = 0
+                                ep_entry = {
+                                    "src_path": sfp,
+                                    "filename": sfn,
+                                    "episode_key": ep_meta["key"],
+                                    "target_season": t_season,
+                                    "target_path": t_path,
+                                    "size_bytes": sz,
+                                    "quality_label": qual["quality_label"],
+                                }
+                                if ep_meta["key"] in real_season_ep_paths:
+                                    ep_entry["existing_path"] = real_season_ep_paths[ep_meta["key"]]
+                                    dup_eps.append(ep_entry)
                                 else:
-                                    qual = inspect_video_quality(sfp, use_mediainfo=False)
-                                    t_season = format_season_folder(ep_meta.get("season"))
-                                    t_name = format_sonarr_episode_name(series_obj, ep_meta, qual["quality_label"], ext)
-                                    t_path = norm_path(os.path.join(cpath, t_season, t_name))
-                                    try:
-                                        sz = os.path.getsize(sfp)
-                                    except OSError:
-                                        sz = 0
-                                    missing_eps.append(
-                                        {
-                                            "src_path": sfp,
-                                            "filename": sfn,
-                                            "episode_key": ep_meta["key"],
-                                            "target_season": t_season,
-                                            "target_path": t_path,
-                                            "size_bytes": sz,
-                                            "quality_label": qual["quality_label"],
-                                        }
-                                    )
+                                    missing_eps.append(ep_entry)
                         stale_season_folders.append(
                             {
                                 "id": uuid.uuid5(uuid.NAMESPACE_DNS, norm_key(root)).hex[:12],
                                 "path": norm_path(root),
                                 "name": f"{child.name}\\{sub_name}",
+                                "kind": "redundant_season",
+                                "prune_dir": True,
                                 "series_id": (series_obj or {}).get("id"),
                                 "series_title": (series_obj or {}).get("title") or child.name,
                                 "series_path": cpath,
                                 "folder_name": sub_name,
                                 "video_count": sub_vid_count,
                                 "missing_episodes": missing_eps,
+                                "duplicate_episodes": dup_eps,
                                 "missing_count": len(missing_eps),
-                                "duplicate_count": dup_ep_count,
+                                "duplicate_count": len(dup_eps),
                                 "expected_seasons": expected_hint,
-                                "badge": "STALE SEASON (HAS VIDEO)",
+                                "badge": "REDUNDANT SEASON (HAS VIDEO)",
+                            }
+                        )
+                    else:
+                        # Canonical season folder: check for nested per-episode release subfolders (e.g. Season 01\Show.S01E01.1080p\)
+                        try:
+                            for nested in os.scandir(root):
+                                if not nested.is_dir(follow_symlinks=False):
+                                    continue
+                                n_missing: List[Dict[str, Any]] = []
+                                n_dup: List[Dict[str, Any]] = []
+                                n_vid_cnt = 0
+                                for nroot, _, nfns in os.walk(nested.path):
+                                    for nfn in nfns:
+                                        nfp = norm_path(os.path.join(nroot, nfn))
+                                        ext = os.path.splitext(nfn)[1].lower()
+                                        if ext not in VIDEO_EXTENSIONS or is_sample_video_file(nfp):
+                                            continue
+                                        n_vid_cnt += 1
+                                        stale_claimed_paths.add(norm_key(nfp))
+                                        ep_meta = parse_episode_metadata(nfp)
+                                        qual = inspect_video_quality(nfp, use_mediainfo=False)
+                                        t_season = format_season_folder(ep_meta.get("season"))
+                                        t_season_dir = norm_path(os.path.join(cpath, t_season))
+                                        t_name = format_sonarr_episode_name(series_obj, ep_meta, qual["quality_label"], ext, max_dir_len=len(t_season_dir))
+                                        t_path = norm_path(os.path.join(t_season_dir, t_name))
+                                        try:
+                                            sz = os.path.getsize(_win_long_path(nfp))
+                                        except OSError:
+                                            sz = 0
+                                        ep_entry = {
+                                            "src_path": nfp,
+                                            "filename": nfn,
+                                            "episode_key": ep_meta["key"],
+                                            "target_season": t_season,
+                                            "target_path": t_path,
+                                            "size_bytes": sz,
+                                            "quality_label": qual["quality_label"],
+                                        }
+                                        if ep_meta["key"] in real_season_ep_paths and norm_key(real_season_ep_paths[ep_meta["key"]]) != norm_key(nfp):
+                                            ep_entry["existing_path"] = real_season_ep_paths[ep_meta["key"]]
+                                            n_dup.append(ep_entry)
+                                        else:
+                                            n_missing.append(ep_entry)
+                                if n_vid_cnt > 0:
+                                    stale_season_folders.append(
+                                        {
+                                            "id": uuid.uuid5(uuid.NAMESPACE_DNS, "nested:" + norm_key(nested.path)).hex[:12],
+                                            "path": norm_path(nested.path),
+                                            "name": f"{child.name}\\{sub_name}\\{nested.name}",
+                                            "kind": "nested_release_folder",
+                                            "prune_dir": True,
+                                            "series_id": (series_obj or {}).get("id"),
+                                            "series_title": (series_obj or {}).get("title") or child.name,
+                                            "series_path": cpath,
+                                            "folder_name": nested.name,
+                                            "video_count": n_vid_cnt,
+                                            "missing_episodes": n_missing,
+                                            "duplicate_episodes": n_dup,
+                                            "missing_count": len(n_missing),
+                                            "duplicate_count": len(n_dup),
+                                            "expected_seasons": sub_name,
+                                            "badge": "NESTED RELEASE FOLDER",
+                                        }
+                                    )
+                        except OSError:
+                            pass
+
+            # Check for loose episode video files sitting directly in the series root folder
+            if loose_root_videos:
+                l_missing: List[Dict[str, Any]] = []
+                l_dup: List[Dict[str, Any]] = []
+                for lfp in loose_root_videos:
+                    stale_claimed_paths.add(norm_key(lfp))
+                    lfn = os.path.basename(lfp)
+                    ext = os.path.splitext(lfn)[1].lower()
+                    ep_meta = parse_episode_metadata(lfp)
+                    qual = inspect_video_quality(lfp, use_mediainfo=False)
+                    t_season = format_season_folder(ep_meta.get("season"))
+                    t_season_dir = norm_path(os.path.join(cpath, t_season))
+                    t_name = format_sonarr_episode_name(series_obj, ep_meta, qual["quality_label"], ext, max_dir_len=len(t_season_dir))
+                    t_path = norm_path(os.path.join(t_season_dir, t_name))
+                    try:
+                        sz = os.path.getsize(_win_long_path(lfp))
+                    except OSError:
+                        sz = 0
+                    ep_entry = {
+                        "src_path": lfp,
+                        "filename": lfn,
+                        "episode_key": ep_meta["key"],
+                        "target_season": t_season,
+                        "target_path": t_path,
+                        "size_bytes": sz,
+                        "quality_label": qual["quality_label"],
+                    }
+                    if ep_meta["key"] in real_season_ep_paths:
+                        ep_entry["existing_path"] = real_season_ep_paths[ep_meta["key"]]
+                        l_dup.append(ep_entry)
+                    else:
+                        l_missing.append(ep_entry)
+                stale_season_folders.append(
+                    {
+                        "id": uuid.uuid5(uuid.NAMESPACE_DNS, "loose:" + ckey).hex[:12],
+                        "path": cpath,
+                        "name": f"{child.name}\\(Loose Root Episodes)",
+                        "kind": "loose_root_files",
+                        "prune_dir": False,
+                        "series_id": (series_obj or {}).get("id"),
+                        "series_title": (series_obj or {}).get("title") or child.name,
+                        "series_path": cpath,
+                        "folder_name": "(Loose Root Episodes)",
+                        "video_count": len(loose_root_videos),
+                        "missing_episodes": l_missing,
+                        "duplicate_episodes": l_dup,
+                        "missing_count": len(l_missing),
+                        "duplicate_count": len(l_dup),
+                        "expected_seasons": expected_hint,
+                        "badge": "LOOSE ROOT EPISODES",
+                    }
+                )
+
+            # Check canonical season files for mangled '- F...' bloat or wrong-season placement
+            for vfp in child_video_paths:
+                if norm_key(vfp) in stale_claimed_paths:
+                    continue
+                vfn = os.path.basename(vfp)
+                vstem = pathlib.Path(vfp).stem
+                is_mangled = bool(RE_MANGLED_STEM.search(vstem))
+                ep_meta = parse_episode_metadata(vfp)
+                exp_season_num = ep_meta.get("season")
+                cur_parent = norm_path(os.path.dirname(vfp))
+                t_season = format_season_folder(exp_season_num) if exp_season_num is not None else os.path.basename(cur_parent)
+                t_season_dir = norm_path(os.path.join(cpath, t_season))
+                is_wrong_season = (
+                    exp_season_num is not None
+                    and norm_key(os.path.dirname(cur_parent)) == ckey
+                    and norm_key(cur_parent) != norm_key(t_season_dir)
+                )
+                if is_mangled or is_wrong_season:
+                    ext = os.path.splitext(vfn)[1].lower()
+                    qual = inspect_video_quality(vfp, use_mediainfo=False)
+                    t_name = format_sonarr_episode_name(series_obj, ep_meta, qual["quality_label"], ext, max_dir_len=len(t_season_dir))
+                    t_path = norm_path(os.path.join(t_season_dir, t_name))
+                    if norm_key(t_path) != norm_key(vfp):
+                        existing_t = real_season_ep_paths.get(ep_meta["key"])
+                        if existing_t and norm_key(existing_t) == norm_key(vfp):
+                            existing_t = None
+                        reason_lbl = "MANGLED FILENAME & WRONG SEASON" if (is_mangled and is_wrong_season) else (
+                            "MANGLED FILENAME" if is_mangled else "WRONG SEASON FOLDER"
+                        )
+                        malformed_episodes.append(
+                            {
+                                "id": uuid.uuid5(uuid.NAMESPACE_DNS, "mal:" + norm_key(vfp)).hex[:12],
+                                "src_path": vfp,
+                                "filename": vfn,
+                                "series_id": (series_obj or {}).get("id"),
+                                "series_title": (series_obj or {}).get("title") or child.name,
+                                "series_path": cpath,
+                                "episode_key": ep_meta["key"],
+                                "current_folder": os.path.basename(cur_parent),
+                                "target_season": t_season,
+                                "target_path": t_path,
+                                "reason": reason_lbl,
+                                "existing_target": existing_t or "",
                             }
                         )
 
@@ -3642,26 +4707,69 @@ def run_full_scan(job_id: Optional[str] = None) -> Dict[str, Any]:
                 )
             else:
                 empty_folders.extend(season_empty)
+                if not is_tracked_series:
+                    # Series folder in a configured Library / Staging root that is NOT imported into Sonarr
+                    clean_c_title, clean_c_year = clean_series_folder_title(child.name)
+                    norm_child_exact = normalise_title(re.sub(r"\(\d{4}\)$", "", child.name).strip())
+                    norm_child_clean = normalise_title(clean_c_title)
+                    matched_cands = series_by_norm_title.get(norm_child_exact) or series_by_norm_title.get(norm_child_clean) or []
+                    matched_s = matched_cands[0] if matched_cands else None
+                    if len(matched_cands) > 1 and clean_c_year:
+                        for mc in matched_cands:
+                            if mc.get("year") == clean_c_year:
+                                matched_s = mc
+                                break
+                    dup_cnt = sum(1 for vp in child_video_paths if norm_key(vp) in duplicate_paths)
+                    uniq_cnt = max(0, len(child_video_paths) - dup_cnt)
+                    is_dup_folder = matched_s is not None
+                    unimported_series.append(
+                        {
+                            "id": uuid.uuid5(uuid.NAMESPACE_DNS, "unimp:" + ckey).hex[:12],
+                            "folder_name": child.name,
+                            "clean_title": clean_c_title,
+                            "clean_year": clean_c_year,
+                            "path": cpath,
+                            "root_folder": lf,
+                            "video_count": len(child_video_paths),
+                            "duplicate_count": dup_cnt,
+                            "unique_count": uniq_cnt,
+                            "total_bytes": child_video_bytes,
+                            "status": "duplicate_series_folder" if is_dup_folder else "not_in_sonarr",
+                            "badge": "DUPLICATE SERIES FOLDER" if is_dup_folder else "NOT IN SONARR",
+                            "matched_series_id": matched_s.get("id") if matched_s else None,
+                            "matched_series_title": matched_s.get("title") if matched_s else "",
+                            "matched_series_path": norm_path(str(matched_s.get("path") or "")) if matched_s else "",
+                        }
+                    )
     empty_folders.sort(key=lambda e: (e["sonarr_tracked"], not e.get("stale_season", False), e["name"].lower()))
     stale_season_folders.sort(key=lambda s: s["name"].lower())
+    malformed_episodes.sort(key=lambda m: (m["series_title"].lower(), m["episode_key"]))
+    unimported_series.sort(key=lambda u: (u["status"] != "not_in_sonarr", u["folder_name"].lower()))
 
     # 4. Auto-purge Download / Intake subfolders containing zero non-sample video media files
     purged_intake: List[str] = []
     if cfg.get("auto_purge_empty_intake", True):
         purged_intake = _auto_purge_empty_intake_subfolders(intake_folders, active_torrents)
 
+    global _LAST_SCAN_COMPLETED_TS
     with SCAN_STATE_LOCK:
+        _SCAN_RESULTS["scan_seq"] = int(_SCAN_RESULTS.get("scan_seq") or 0) + 1
         _SCAN_RESULTS["last_scan_at"] = utc_now_iso()
+        _LAST_SCAN_COMPLETED_TS = time.time()
         _SCAN_RESULTS["duplicates"] = duplicates
         _SCAN_RESULTS["stranded"] = stranded_items
+        _SCAN_RESULTS["unimported_series"] = unimported_series
         _SCAN_RESULTS["empty_folders"] = empty_folders
         _SCAN_RESULTS["stale_season_folders"] = stale_season_folders
+        _SCAN_RESULTS["malformed_episodes"] = malformed_episodes
         _SCAN_RESULTS["stats"] = {
             "video_files_scanned": video_count,
             "duplicate_groups": len(duplicates),
             "stranded_items": len(stranded_items),
+            "unimported_series": len(unimported_series),
             "empty_folders": len(empty_folders),
             "stale_season_folders": len(stale_season_folders),
+            "malformed_episodes": len(malformed_episodes),
             "intake_purged": len(purged_intake),
         }
     return dict(_SCAN_RESULTS)
@@ -3750,8 +4858,8 @@ def _run_duplicate_swap(job_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         _prune_empty_ancestors(winner_parent, stop_roots)
 
     if series_id:
-        update_job(job_id, progress=95, message="Triggering Sonarr RescanSeries...")
-        trigger_sonarr_rescan(int(series_id))
+        update_job(job_id, progress=95, message="Triggering Sonarr RescanSeries & Rename...")
+        trigger_sonarr_rescan_and_rename(int(series_id))
 
     # Remove resolved item from cached scan results
     with SCAN_STATE_LOCK:
@@ -3801,9 +4909,19 @@ def _run_intake_route(job_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
     label = payload.get("label") or title
 
     if not dest_series_dir:
-        raise ValueError("No destination folder configured. Configure a Default Staging Folder in Settings.")
+        raise ValueError("No destination folder configured. Configure a Library Root or Default Staging Folder in Settings.")
 
     cfg = load_config(include_secrets=True)
+    intake_keys_guard = {norm_key(p) for p in (cfg.get("intake_folders") or []) if p}
+    if intake_root:
+        intake_keys_guard.add(norm_key(intake_root))
+    dst_k_guard = norm_key(dest_series_dir)
+    if (
+        (source_dir and dst_k_guard == norm_key(source_dir))
+        or any(dst_k_guard == ik or dst_k_guard.startswith(ik + "\\") for ik in intake_keys_guard)
+    ):
+        raise ValueError("Destination cannot be inside an Intake Folder. Choose a Library Root Folder or a Default Staging Folder outside Intake.")
+
     stop_roots = {norm_key(p) for p in (cfg.get("library_folders") or []) + (cfg.get("intake_folders") or [])}
     if cfg.get("default_staging_folder"):
         stop_roots.add(norm_key(cfg["default_staging_folder"]))
@@ -3827,17 +4945,38 @@ def _run_intake_route(job_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
     moved_count = 0
     total_files = max(1, len(files))
 
+    used_dst_keys: Set[str] = set()
     for idx, f in enumerate(files):
         check_job_cancelled(job_id)
         src = norm_path(f["path"])
-        if not os.path.exists(src):
+        if not os.path.exists(_win_long_path(src)):
             continue
-        ep_meta = f.get("ep_meta") or parse_episode_metadata(src)
+        # Always fresh-parse metadata so retried jobs never reuse stale/legacy ep_meta
+        ep_meta = parse_episode_metadata(src)
         qual = f.get("quality") or inspect_video_quality(src)
         ext = os.path.splitext(src)[1].lower()
         season_folder = format_season_folder(ep_meta.get("season"))
-        target_name = format_sonarr_episode_name(series_obj, ep_meta, qual.get("quality_label", ""), ext)
-        dst = norm_path(os.path.join(dest_series_dir, season_folder, target_name))
+        dest_season_dir = norm_path(os.path.join(dest_series_dir, season_folder))
+        target_name = format_sonarr_episode_name(
+            series_obj,
+            ep_meta,
+            qual.get("quality_label", ""),
+            ext,
+            max_dir_len=len(dest_season_dir),
+        )
+        dst = norm_path(os.path.join(dest_season_dir, target_name))
+        # Prevent silent overwrite if multi-part files (e.g. S03 E08a & S03 E08b) map to the same filename
+        if norm_key(dst) in used_dst_keys and norm_key(src) != norm_key(dst):
+            stem_d, ext_d = os.path.splitext(target_name)
+            part_m = re.search(r"[Ee]\d{1,3}([a-d])\b", pathlib.Path(src).stem)
+            suffix_tag = f" - Part {part_m.group(1).upper()}" if part_m else " (2)"
+            cand_dst = norm_path(os.path.join(dest_season_dir, f"{stem_d}{suffix_tag}{ext_d}"))
+            counter = 2
+            while norm_key(cand_dst) in used_dst_keys or (os.path.exists(_win_long_path(cand_dst)) and norm_key(cand_dst) != norm_key(src)):
+                counter += 1
+                cand_dst = norm_path(os.path.join(dest_season_dir, f"{stem_d} ({counter}){ext_d}"))
+            dst = cand_dst
+        used_dst_keys.add(norm_key(dst))
 
         def _prog(done_b: int, total_b: int, i=idx):
             base_pct = (i / total_files) * 80
@@ -3868,8 +5007,8 @@ def _run_intake_route(job_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         series_id = _auto_register_series(title, dest_series_dir)
 
     if series_id:
-        update_job(job_id, progress=96, message="Triggering Sonarr RescanSeries...")
-        trigger_sonarr_rescan(int(series_id))
+        update_job(job_id, progress=96, message="Triggering Sonarr RescanSeries & Rename...")
+        trigger_sonarr_rescan_and_rename(int(series_id))
 
     with SCAN_STATE_LOCK:
         _SCAN_RESULTS["stranded"] = [s for s in _SCAN_RESULTS["stranded"] if s["id"] != payload.get("stranded_id")]
@@ -4296,6 +5435,329 @@ def is_admin() -> bool:
         return False
 
 
+# ---------------------------------------------------------------------------
+# Post-Move Fragmentation Check, Auto-Contig & Free-Space Consolidation (/X)
+# ---------------------------------------------------------------------------
+
+POST_MOVE_CONTIG_MIN_BYTES = 500 * 1024 * 1024  # 500 MiB
+_CONTIG_QUEUE_LOCK = threading.Lock()
+_CONTIG_QUEUE: List[str] = []
+_CONTIG_WAKE_EVENT = threading.Event()
+_MEDIA_CACHE_LOCK = threading.Lock()
+_MEDIA_CACHE: Dict[str, Any] = {"ts": 0.0, "disks": []}
+
+
+def _get_cached_physical_drive_media(max_age: float = 300.0) -> List[Dict[str, Any]]:
+    now = time.time()
+    with _MEDIA_CACHE_LOCK:
+        if _MEDIA_CACHE["disks"] and (now - _MEDIA_CACHE["ts"]) < max_age:
+            return list(_MEDIA_CACHE["disks"])
+    disks = detect_physical_drive_media()
+    with _MEDIA_CACHE_LOCK:
+        _MEDIA_CACHE["ts"] = time.time()
+        _MEDIA_CACHE["disks"] = list(disks)
+    return disks
+
+
+def _resolve_contig_executable(cfg: Optional[Dict[str, Any]] = None) -> str:
+    c = cfg or load_config(include_secrets=False)
+    contig_path = str(c.get("defrag_contig_path") or "").strip()
+    if contig_path and os.path.isfile(contig_path):
+        return contig_path
+    for local_name in ("Contig64.exe", "contig64.exe", "contig.exe"):
+        cand = BASE_DIR / local_name
+        if cand.is_file():
+            return str(cand)
+    found = shutil.which("contig64.exe") or shutil.which("contig.exe")
+    return found or ""
+
+
+def get_file_fragment_count(filepath: str) -> Optional[int]:
+    """
+    Returns exact NTFS fragment (extent) count using Win32 DeviceIoControl
+    FSCTL_GET_RETRIEVAL_POINTERS (0x00090073) (< 1 ms, zero subprocess overhead),
+    falling back to Contig64.exe -a if unavailable.
+    """
+    if not filepath or not os.path.isfile(filepath):
+        return None
+
+    if os.name == "nt":
+        try:
+            import struct
+            k32 = ctypes.windll.kernel32
+            k32.CreateFileW.argtypes = [
+                ctypes.wintypes.LPCWSTR, ctypes.wintypes.DWORD, ctypes.wintypes.DWORD,
+                ctypes.c_void_p, ctypes.wintypes.DWORD, ctypes.wintypes.DWORD, ctypes.wintypes.HANDLE,
+            ]
+            k32.CreateFileW.restype = ctypes.wintypes.HANDLE
+            k32.DeviceIoControl.argtypes = [
+                ctypes.wintypes.HANDLE, ctypes.wintypes.DWORD, ctypes.c_void_p, ctypes.wintypes.DWORD,
+                ctypes.c_void_p, ctypes.wintypes.DWORD, ctypes.POINTER(ctypes.wintypes.DWORD), ctypes.c_void_p,
+            ]
+            k32.DeviceIoControl.restype = ctypes.wintypes.BOOL
+            k32.CloseHandle.argtypes = [ctypes.wintypes.HANDLE]
+            k32.CloseHandle.restype = ctypes.wintypes.BOOL
+
+            FILE_READ_ATTRIBUTES = 0x0080
+            FILE_SHARE_ALL = 0x00000001 | 0x00000002 | 0x00000004
+            OPEN_EXISTING = 3
+            INVALID_HANDLE_VALUE = ctypes.wintypes.HANDLE(-1).value
+            FSCTL_GET_RETRIEVAL_POINTERS = 0x00090073
+            ERROR_MORE_DATA = 234
+            ERROR_HANDLE_EOF = 38
+
+            handle = k32.CreateFileW(os.path.abspath(filepath), FILE_READ_ATTRIBUTES, FILE_SHARE_ALL, None, OPEN_EXISTING, 0, None)
+            if handle and handle != INVALID_HANDLE_VALUE:
+                try:
+                    extents = 0
+                    starting_vcn = 0
+                    out_buf = ctypes.create_string_buffer(16 + 16 * 1024)
+                    bytes_ret = ctypes.wintypes.DWORD(0)
+                    for _ in range(128):
+                        in_buf = struct.pack("<q", starting_vcn)
+                        ok = k32.DeviceIoControl(
+                            handle, FSCTL_GET_RETRIEVAL_POINTERS,
+                            in_buf, len(in_buf),
+                            out_buf, len(out_buf),
+                            ctypes.byref(bytes_ret), None,
+                        )
+                        err = 0 if ok else k32.GetLastError()
+                        if not ok and err not in (ERROR_MORE_DATA, ERROR_HANDLE_EOF):
+                            if extents > 0:
+                                return extents
+                            break
+                        if err == ERROR_HANDLE_EOF:
+                            return max(1, extents)
+                        raw = out_buf.raw[: bytes_ret.value]
+                        if len(raw) < 16:
+                            return max(1, extents)
+                        ecount = struct.unpack_from("<I", raw, 0)[0]
+                        if ecount == 0:
+                            return max(1, extents)
+                        last_next_vcn = starting_vcn
+                        for idx in range(ecount):
+                            off = 16 + idx * 16
+                            if off + 16 > len(raw):
+                                break
+                            next_vcn, lcn = struct.unpack_from("<qq", raw, off)
+                            if lcn != -1:
+                                extents += 1
+                            last_next_vcn = next_vcn
+                        if ok:
+                            return max(1, extents)
+                        if last_next_vcn <= starting_vcn:
+                            return max(1, extents)
+                        starting_vcn = last_next_vcn
+                    if extents > 0:
+                        return extents
+                finally:
+                    k32.CloseHandle(handle)
+        except Exception:
+            pass
+
+    # Fallback: Contig64.exe -a -nobanner -accepteula
+    contig_exe = _resolve_contig_executable()
+    if contig_exe:
+        try:
+            proc = subprocess.run(
+                [contig_exe, "-a", "-nobanner", "-accepteula", filepath],
+                capture_output=True, text=True, timeout=20,
+                creationflags=0x08000000 if os.name == "nt" else 0,
+            )
+            out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+            m = re.search(r"is in\s+(\d+)\s+fragment", out, re.IGNORECASE)
+            if m:
+                return int(m.group(1))
+            if re.search(r"is defragmented|average fragmentation:\s*1(\.0+)?\s+frag", out, re.IGNORECASE):
+                return 1
+        except Exception:
+            pass
+    return None
+
+
+def start_free_space_consolidation(
+    drive: str,
+    trigger_source: str = "manual",
+    media_list: Optional[List[Dict[str, Any]]] = None,
+    free_pct_override: Optional[float] = None,
+    is_admin_override: Optional[bool] = None,
+) -> Dict[str, Any]:
+    """
+    Runs Windows defrag.exe <X:> /X /U /V (Free-Space Consolidation) with 4 safety guardrails:
+      1. Target drive must be a confirmed spinning HDD (never SSD or Unknown).
+      2. Drive must have >= 10% free space (for trigger_source='auto').
+      3. Drive must not have run defrag /X within the last 7 days (for trigger_source='auto').
+      4. Process must be running as Administrator (logs actionable warning if not).
+    """
+    drv_letter = str(drive or "").strip().rstrip(":\\/").upper()
+    if len(drv_letter) != 1 or not drv_letter.isalpha():
+        return {"ok": False, "reason": "invalid_drive", "message": f"Invalid drive letter: {drive}"}
+    drv_colon = f"{drv_letter}:"
+    drv_root = f"{drv_letter}:\\"
+
+    disks = media_list if media_list is not None else _get_cached_physical_drive_media()
+    disk_info = next((d for d in disks if str(d.get("drive_letter") or "").upper() == drv_letter), None)
+    if not disk_info or not disk_info.get("defrag_eligible") or str(disk_info.get("media_type") or "").upper() != "HDD":
+        mtype = (disk_info or {}).get("media_type", "Unknown")
+        msg = f"Free-space consolidation skipped for {drv_colon}: drive is '{mtype}' (only confirmed spinning HDDs allowed)."
+        LOGGER.warning(msg)
+        return {"ok": False, "reason": "not_hdd", "message": msg}
+
+    if free_pct_override is not None:
+        free_pct = float(free_pct_override)
+    else:
+        try:
+            usage = shutil.disk_usage(drv_root)
+            free_pct = (usage.free / usage.total) * 100.0 if usage.total > 0 else 0.0
+        except OSError:
+            free_pct = 0.0
+
+    if trigger_source == "auto" and free_pct < 10.0:
+        msg = f"Auto free-space consolidation skipped for {drv_colon}: only {free_pct:.1f}% free space (minimum 10% required)."
+        LOGGER.info(msg)
+        return {"ok": False, "reason": "low_free_space", "message": msg}
+
+    cfg = load_config(include_secrets=False)
+    last_runs = dict(cfg.get("defrag_x_last_runs") or {})
+    last_ts = float(last_runs.get(drv_colon) or last_runs.get(drv_letter) or 0.0)
+    cooldown_s = 7 * 86400
+    if trigger_source == "auto" and last_ts > 0 and (time.time() - last_ts) < cooldown_s:
+        rem_days = (cooldown_s - (time.time() - last_ts)) / 86400.0
+        msg = f"Auto free-space consolidation skipped for {drv_colon}: ran recently ({rem_days:.1f} day(s) left in 7-day cooldown)."
+        LOGGER.info(msg)
+        return {"ok": False, "reason": "cooldown_active", "message": msg}
+
+    admin_ok = is_admin() if is_admin_override is None else bool(is_admin_override)
+    if not admin_ok:
+        msg = (
+            f"Free-space consolidation (defrag {drv_colon} /X) requires Administrator privileges. "
+            "Use 'Restart as Administrator (UAC)' in Maintenance."
+        )
+        LOGGER.warning(msg)
+        return {"ok": False, "reason": "admin_required", "message": msg}
+
+    jid = submit_job(
+        "defrag_x",
+        f"Free-Space Consolidation ({drv_colon} /X)",
+        lambda j, d=drv_colon: _run_free_space_consolidation_job(j, d),
+        {"drive": drv_colon, "trigger_source": trigger_source},
+    )
+    return {"ok": True, "job_id": jid, "drive": drv_colon, "message": f"Queued free-space consolidation (defrag {drv_colon} /X)."}
+
+
+def _run_free_space_consolidation_job(job_id: str, drv_colon: str) -> Dict[str, Any]:
+    wait_for_peer_drive_idle(
+        [drv_colon],
+        on_wait=lambda msg, _st: update_job(job_id, progress=5, message=msg),
+        check_cancel=lambda: check_job_cancelled(job_id),
+    )
+    with track_peer_disk_op("defrag_x", [drv_colon], f"Consolidating free space on {drv_colon} (defrag /X)"):
+        update_job(job_id, progress=15, message=f"Running defrag.exe {drv_colon} /X /U /V...")
+        proc = subprocess.Popen(
+            ["defrag.exe", drv_colon, "/X", "/U", "/V"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            creationflags=0x08000000 if os.name == "nt" else 0,
+        )
+        _register_job_subprocess(job_id, proc)
+        try:
+            while proc.poll() is None:
+                if is_job_cancelled(job_id):
+                    proc.terminate()
+                    raise JobCancelledError("Cancelled by user.")
+                time.sleep(1.0)
+        finally:
+            _register_job_subprocess(job_id, None)
+        if proc.returncode != 0:
+            err_txt = (proc.stderr.read() if proc.stderr else "").strip()[:240]
+            raise RuntimeError(f"defrag.exe {drv_colon} /X exited with code {proc.returncode}: {err_txt}")
+
+    cfg = load_config(include_secrets=False)
+    last_runs = dict(cfg.get("defrag_x_last_runs") or {})
+    last_runs[drv_colon] = time.time()
+    save_config({"defrag_x_last_runs": last_runs})
+    return {"drive": drv_colon, "message": f"Free-space consolidation complete for {drv_colon}."}
+
+
+def enqueue_post_move_contig(filepath: str) -> None:
+    """Enqueues moved video files >= 500 MiB for non-blocking background HDD fragmentation check."""
+    if not filepath:
+        return
+    ext = os.path.splitext(filepath)[1].lower()
+    if ext not in VIDEO_EXTENSIONS:
+        return
+    try:
+        if not os.path.isfile(filepath) or os.path.getsize(filepath) < POST_MOVE_CONTIG_MIN_BYTES:
+            return
+    except OSError:
+        return
+    with _CONTIG_QUEUE_LOCK:
+        if filepath not in _CONTIG_QUEUE:
+            _CONTIG_QUEUE.append(filepath)
+    _CONTIG_WAKE_EVENT.set()
+
+
+def _post_move_contig_worker() -> None:
+    """Single non-blocking background worker checking moved video files on confirmed spinning HDDs."""
+    while not _SHUTDOWN_EVENT.is_set():
+        _CONTIG_WAKE_EVENT.wait(timeout=5.0)
+        _CONTIG_WAKE_EVENT.clear()
+        while not _SHUTDOWN_EVENT.is_set():
+            with _CONTIG_QUEUE_LOCK:
+                if not _CONTIG_QUEUE:
+                    break
+                fpath = _CONTIG_QUEUE.pop(0)
+            try:
+                cfg = load_config(include_secrets=False)
+                if not bool(cfg.get("post_move_auto_contig", True)):
+                    continue
+                if not os.path.isfile(fpath) or os.path.getsize(fpath) < POST_MOVE_CONTIG_MIN_BYTES:
+                    continue
+                drv_colon = os.path.splitdrive(norm_path(fpath))[0].upper()
+                drv_letter = drv_colon.rstrip(":")
+                if not drv_letter:
+                    continue
+                disks = _get_cached_physical_drive_media()
+                disk_info = next((d for d in disks if str(d.get("drive_letter") or "").upper() == drv_letter), None)
+                if not disk_info or not disk_info.get("defrag_eligible") or str(disk_info.get("media_type") or "").upper() != "HDD":
+                    continue
+
+                # Yield while local transfers or Radarr Companion are busy on the same drive
+                while not _SHUTDOWN_EVENT.is_set():
+                    with ACTIVE_TRANSFERS_LOCK:
+                        local_busy = bool(_ACTIVE_TRANSFERS)
+                    if local_busy:
+                        _SHUTDOWN_EVENT.wait(2.0)
+                        continue
+                    break
+                if _SHUTDOWN_EVENT.is_set():
+                    return
+                wait_for_peer_drive_idle([drv_colon])
+
+                frags = get_file_fragment_count(fpath)
+                if frags is None or frags <= 2:
+                    continue
+                contig_exe = _resolve_contig_executable(cfg)
+                if not contig_exe:
+                    LOGGER.info("Post-move check: %s has %d fragment(s) on HDD %s, but Contig64.exe is not configured.", os.path.basename(fpath), frags, drv_colon)
+                    continue
+
+                LOGGER.info("Post-move auto-contig: %s has %d fragment(s) on HDD %s — running Contig64.exe...", os.path.basename(fpath), frags, drv_colon)
+                with track_peer_disk_op("contig", [drv_colon], f"Defragmenting {os.path.basename(fpath)} ({frags} fragments)"):
+                    subprocess.run(
+                        [contig_exe, "-nobanner", "-accepteula", fpath],
+                        capture_output=True, text=True, timeout=600,
+                        creationflags=0x08000000 if os.name == "nt" else 0,
+                    )
+                after_frags = get_file_fragment_count(fpath)
+                LOGGER.info("Post-move auto-contig finished for %s: %s -> %s fragment(s).", os.path.basename(fpath), frags, after_frags)
+                if after_frags is not None and after_frags > 2:
+                    start_free_space_consolidation(drv_colon, trigger_source="auto", media_list=disks)
+            except Exception as exc:
+                LOGGER.warning("Post-move auto-contig worker warning for %s: %s", os.path.basename(fpath), exc)
+
+
 def detect_physical_drive_media() -> List[Dict[str, Any]]:
     if os.name != "nt":
         return []
@@ -4432,6 +5894,38 @@ def _defrag_scheduler_loop() -> None:
             pass
 
 
+def _auto_scan_scheduler_loop() -> None:
+    """In-app background scheduler loop scanning all online drives every X minutes (default 5)."""
+    global _LAST_SCAN_COMPLETED_TS
+    _SHUTDOWN_EVENT.wait(20.0)
+    while not _SHUTDOWN_EVENT.is_set():
+        try:
+            cfg = load_config(include_secrets=False)
+            if cfg.get("auto_scan_enabled", True) and (cfg.get("library_folders") or cfg.get("intake_folders")):
+                interval_min = max(1, min(1440, int(cfg.get("auto_scan_interval_minutes", 5) or 5)))
+                due = (_LAST_SCAN_COMPLETED_TS <= 0.0) or ((time.time() - _LAST_SCAN_COMPLETED_TS) >= (interval_min * 60))
+                if due and active_jobs_count() == 0:
+                    with ACTIVE_TRANSFERS_LOCK:
+                        transfer_busy = bool(_ACTIVE_TRANSFERS)
+                    peer_busy = False
+                    if not transfer_busy and cfg.get("wait_for_peer_disk_ops", True):
+                        try:
+                            p_scan = query_peer_scan_status()
+                            p_disk = query_peer_disk_status(use_cache=False)
+                            peer_busy = bool(
+                                (p_scan and (p_scan.get("scan_active") or p_scan.get("waiting_for_peer")))
+                                or (p_disk and p_disk.get("peer_busy"))
+                            )
+                        except Exception:
+                            peer_busy = False
+                    if not transfer_busy and not peer_busy:
+                        _LAST_SCAN_COMPLETED_TS = time.time()
+                        submit_job("scan", f"Auto Multi-Drive Scan ({interval_min}m)", lambda j: _run_scan_job(j))
+        except Exception as exc:
+            LOGGER.warning("Auto-scan scheduler error: %s", exc)
+        _SHUTDOWN_EVENT.wait(10.0)
+
+
 def restart_as_admin() -> Dict[str, Any]:
     if os.name != "nt":
         raise OSError("UAC elevation is only supported on Windows.")
@@ -4500,7 +5994,10 @@ class SonarrCompanionHandler(http.server.BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Frame-Options", "DENY")
         self.end_headers()
         self.wfile.write(raw)
 
@@ -4508,7 +6005,10 @@ class SonarrCompanionHandler(http.server.BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(content)))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Frame-Options", "DENY")
         self.end_headers()
         self.wfile.write(content)
 
@@ -4522,6 +6022,7 @@ class SonarrCompanionHandler(http.server.BaseHTTPRequestHandler):
         return json.loads(raw.decode("utf-8"))
 
     def do_GET(self) -> None:
+        global _LAST_CLIENT_POLL_TS
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
 
@@ -4529,6 +6030,7 @@ class SonarrCompanionHandler(http.server.BaseHTTPRequestHandler):
             if path in {"/", "/index.html", "/dashboard.html"}:
                 if not str(self.headers.get("User-Agent") or "").startswith("Python-urllib"):
                     _CLIENT_CONNECTED_EVENT.set()
+                    _LAST_CLIENT_POLL_TS = time.time()
                 if not DASHBOARD_PATH.is_file():
                     self._send_html(b"<h1>dashboard.html not found</h1>", status=404)
                     return
@@ -4538,6 +6040,7 @@ class SonarrCompanionHandler(http.server.BaseHTTPRequestHandler):
             if path == "/api/health":
                 if not str(self.headers.get("User-Agent") or "").startswith("Python-urllib"):
                     _CLIENT_CONNECTED_EVENT.set()
+                    _LAST_CLIENT_POLL_TS = time.time()
                 scan_snap = get_local_scan_status_payload()
                 self._send_json(
                     {
@@ -4562,11 +6065,21 @@ class SonarrCompanionHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(get_local_scan_status_payload())
                 return
 
+            if path == "/api/peer/status":
+                self._send_json(query_peer_disk_status(use_cache=False))
+                return
+
             if path == "/api/config":
+                if not str(self.headers.get("User-Agent") or "").startswith("Python-urllib"):
+                    _CLIENT_CONNECTED_EVENT.set()
+                    _LAST_CLIENT_POLL_TS = time.time()
                 self._send_json(load_config(include_secrets=False))
                 return
 
             if path == "/api/scan/results":
+                if not str(self.headers.get("User-Agent") or "").startswith("Python-urllib"):
+                    _CLIENT_CONNECTED_EVENT.set()
+                    _LAST_CLIENT_POLL_TS = time.time()
                 with SCAN_STATE_LOCK:
                     self._send_json(dict(_SCAN_RESULTS))
                 return
@@ -4575,9 +6088,10 @@ class SonarrCompanionHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(get_drives_overview())
                 return
 
-            if path == "/api/jobs":
+            if path == "/api/jobs" or path == "/api/job_status":
                 if not str(self.headers.get("User-Agent") or "").startswith("Python-urllib"):
                     _CLIENT_CONNECTED_EVENT.set()
+                    _LAST_CLIENT_POLL_TS = time.time()
                 cfg = load_config(include_secrets=False)
                 self._send_json(
                     {
@@ -4590,6 +6104,11 @@ class SonarrCompanionHandler(http.server.BaseHTTPRequestHandler):
                         "hung_purge_unit": str(cfg.get("job_hung_purge_unit", "hours") or "hours"),
                         "hung_auto_purge": bool(cfg.get("job_hung_auto_purge", True)),
                         "retry_queue": list_retry_queue(),
+                        "peer_status": query_peer_disk_status(use_cache=True),
+                        "scan_seq": int(_SCAN_RESULTS.get("scan_seq") or 0),
+                        "last_scan_at": _SCAN_RESULTS.get("last_scan_at"),
+                        "auto_scan_enabled": bool(cfg.get("auto_scan_enabled", True)),
+                        "auto_scan_interval_minutes": int(cfg.get("auto_scan_interval_minutes", 5) or 5),
                     }
                 )
                 return
@@ -4614,7 +6133,7 @@ class SonarrCompanionHandler(http.server.BaseHTTPRequestHandler):
                 return
 
             if path == "/api/quarantine":
-                self._send_json({"items": list_quarantine_items()})
+                self._send_json(get_quarantine_overview())
                 return
 
             if path == "/api/maintenance/status":
@@ -4626,6 +6145,8 @@ class SonarrCompanionHandler(http.server.BaseHTTPRequestHandler):
                         "defrag_schedule": cfg.get("defrag_schedule", "off"),
                         "defrag_contig_path": cfg.get("defrag_contig_path", ""),
                         "defrag_last_run": cfg.get("defrag_last_run", ""),
+                        "defrag_x_last_runs": cfg.get("defrag_x_last_runs", {}),
+                        "peer_status": query_peer_disk_status(use_cache=True),
                     }
                 )
                 return
@@ -4711,11 +6232,22 @@ class SonarrCompanionHandler(http.server.BaseHTTPRequestHandler):
             # Stranded Intake Route / Route All
             if path == "/api/intake/route":
                 sid = body.get("id")
+                dest_root_override = norm_path(str(body.get("dest_root") or ""))
                 with SCAN_STATE_LOCK:
                     item = next((s for s in _SCAN_RESULTS["stranded"] if s["id"] == sid), None)
+                    item = dict(item) if item else None
                 if not item:
                     self._send_json({"error": "Stranded item not found. Run a fresh scan."}, status=404)
                     return
+                if dest_root_override and item.get("route_mode") != "sonarr_series":
+                    cfg_cur = load_config(include_secrets=False)
+                    intake_ks = {norm_key(p) for p in (cfg_cur.get("intake_folders") or []) if p}
+                    ov_k = norm_key(dest_root_override)
+                    if any(ov_k == ik or ov_k.startswith(ik + "\\") for ik in intake_ks):
+                        self._send_json({"error": "Destination root cannot be inside an Intake Folder."}, status=400)
+                        return
+                    clean_t = item.get("clean_title") or clean_series_folder_title(item.get("title") or "")[0] or item.get("title") or "Series"
+                    item["dest_series_dir"] = norm_path(os.path.join(dest_root_override, sanitise_filename(clean_t)))
                 res = _queue_stranded_item(item)
                 self._send_json(res)
                 return
@@ -4758,10 +6290,11 @@ class SonarrCompanionHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json({"job_id": jid, "count": len(selected)})
                 return
 
-            # Rescue missing episodes from a stale/invalid season folder (and optionally prune it)
+            # Rescue missing episodes & consolidate duplicates from a stale/redundant season folder (and optionally prune it)
             if path == "/api/stale_seasons/rescue_and_prune":
                 stale_id = str(body.get("id") or "")
                 prune_after = bool(body.get("prune_after", True))
+                resolve_dups = bool(body.get("resolve_duplicates", True))
                 with SCAN_STATE_LOCK:
                     item = next((s for s in _SCAN_RESULTS.get("stale_season_folders") or [] if s["id"] == stale_id), None)
                 if not item:
@@ -4769,9 +6302,154 @@ class SonarrCompanionHandler(http.server.BaseHTTPRequestHandler):
                     return
                 jid = submit_job(
                     "rescue_stale_season",
-                    f"Rescue & Rename: {item['name']}",
-                    lambda j, it=dict(item), pa=prune_after: _run_rescue_stale_season(j, it, pa),
-                    {"stale_id": stale_id, "prune_after": prune_after, "item": dict(item)},
+                    f"Consolidate & Prune: {item['name']}",
+                    lambda j, it=dict(item), pa=prune_after, rd=resolve_dups: _run_rescue_stale_season(j, it, pa, rd),
+                    {"stale_id": stale_id, "prune_after": prune_after, "resolve_duplicates": resolve_dups, "item": dict(item)},
+                )
+                self._send_json({"job_id": jid})
+                return
+
+            if path == "/api/stale_seasons/consolidate_all":
+                with SCAN_STATE_LOCK:
+                    all_stale = list(_SCAN_RESULTS.get("stale_season_folders") or [])
+                if not all_stale:
+                    self._send_json({"queued": 0, "message": "No redundant season folders to consolidate."})
+                    return
+                job_ids = []
+                for item in all_stale:
+                    jid = submit_job(
+                        "rescue_stale_season",
+                        f"Consolidate & Prune: {item['name']}",
+                        lambda j, it=dict(item): _run_rescue_stale_season(j, it, True, True),
+                        {"stale_id": item["id"], "prune_after": True, "resolve_duplicates": True, "item": dict(item)},
+                    )
+                    job_ids.append(jid)
+                self._send_json({"queued": len(job_ids), "job_ids": job_ids})
+                return
+
+            # Unimported Series Lookup, Import Preview & Reconcile Duplicate Folder
+            if path == "/api/unimported_series/lookup":
+                raw_query = str(body.get("query") or "").strip()
+                folder_path = str(body.get("folder_path") or "").strip()
+                if not raw_query and folder_path:
+                    raw_query, _ = clean_series_folder_title(os.path.basename(folder_path))
+                if not raw_query:
+                    self._send_json({"error": "Search query is required."}, status=400)
+                    return
+                raw_results = sonarr_request(f"/api/v3/series/lookup?term={urllib.parse.quote(raw_query)}") or []
+                qps = _SONARR_CACHE.get("quality_profiles") or []
+                if not qps:
+                    try:
+                        qps = sonarr_request("/api/v3/qualityprofile") or []
+                        _SONARR_CACHE["quality_profiles"] = qps
+                    except Exception:
+                        qps = []
+                if not _SONARR_CACHE.get("naming"):
+                    try:
+                        _SONARR_CACHE["naming"] = sonarr_request("/api/v3/config/naming") or {}
+                    except Exception:
+                        pass
+                cfg_cur = load_config(include_secrets=False)
+                intake_ks = {norm_key(p) for p in (cfg_cur.get("intake_folders") or []) if p}
+                avail_roots = [norm_path(p) for p in (cfg_cur.get("library_folders") or []) if p]
+                for rf in (_SONARR_CACHE.get("root_folders") or []):
+                    rp = norm_path(str(rf.get("path") or ""))
+                    if rp and norm_key(rp) not in {norm_key(x) for x in avail_roots} and norm_key(rp) not in intake_ks:
+                        avail_roots.append(rp)
+                candidates = []
+                for c in raw_results[:15]:
+                    if not isinstance(c, dict):
+                        continue
+                    c_title = str(c.get("title") or "")
+                    c_year = c.get("year")
+                    c_tvdb = c.get("tvdbId")
+                    candidates.append(
+                        {
+                            "tvdbId": c_tvdb,
+                            "title": c_title,
+                            "year": c_year,
+                            "seriesType": c.get("seriesType", "standard"),
+                            "seasonCount": len(c.get("seasons") or []),
+                            "overview": str(c.get("overview") or "")[:240],
+                            "network": str(c.get("network") or ""),
+                            "status": str(c.get("status") or ""),
+                            "existingId": c.get("id"),
+                            "suggestedFolderName": format_sonarr_series_folder_name(c_title, c_year, c_tvdb),
+                        }
+                    )
+                self._send_json(
+                    {
+                        "query": raw_query,
+                        "candidates": candidates,
+                        "quality_profiles": [{"id": p["id"], "name": p["name"]} for p in qps if isinstance(p, dict) and p.get("id") is not None],
+                        "root_folders": avail_roots,
+                    }
+                )
+                return
+
+            if path == "/api/unimported_series/import":
+                unimp_id = str(body.get("id") or "")
+                stranded_id = str(body.get("stranded_id") or "")
+                opts = {
+                    "tvdb_id": body.get("tvdb_id"),
+                    "quality_profile_id": body.get("quality_profile_id"),
+                    "monitor_mode": str(body.get("monitor_mode") or "all"),
+                    "series_type": str(body.get("series_type") or ""),
+                    "rename_folder": bool(body.get("rename_folder", False)),
+                    "root_folder": norm_path(str(body.get("root_folder") or "")),
+                    "query": str(body.get("query") or ""),
+                }
+                if stranded_id:
+                    with SCAN_STATE_LOCK:
+                        s_item = next((s for s in _SCAN_RESULTS.get("stranded") or [] if s["id"] == stranded_id), None)
+                        s_item = dict(s_item) if s_item else None
+                    if not s_item:
+                        self._send_json({"error": "Stranded intake item not found. Run a fresh scan."}, status=404)
+                        return
+                    target_root = opts["root_folder"] or (s_item.get("available_roots") or [""])[0]
+                    if not target_root:
+                        self._send_json({"error": "Select a target Library Root Folder to import this series into."}, status=400)
+                        return
+                    imp_res = import_unimported_series_to_sonarr(
+                        {
+                            "id": "",
+                            "folder_name": s_item.get("clean_title") or s_item.get("title") or "Series",
+                            "path": "",
+                            "root_folder": target_root,
+                            "create_dir": True,
+                        },
+                        options=opts,
+                    )
+                    s_item["series_id"] = imp_res.get("series_id")
+                    s_item["dest_series_dir"] = imp_res.get("path")
+                    s_item["title"] = imp_res.get("title") or s_item.get("title")
+                    route_res = _queue_stranded_item(s_item)
+                    imp_res["route"] = route_res
+                    imp_res["message"] = f"{imp_res['message']} Intake routing queued."
+                    self._send_json(imp_res)
+                    return
+
+                with SCAN_STATE_LOCK:
+                    item = next((u for u in _SCAN_RESULTS.get("unimported_series") or [] if u["id"] == unimp_id), None)
+                if not item:
+                    self._send_json({"error": "Unimported series not found. Run a fresh scan."}, status=404)
+                    return
+                res = import_unimported_series_to_sonarr(item, options=opts)
+                self._send_json(res)
+                return
+
+            if path == "/api/unimported_series/reconcile":
+                unimp_id = str(body.get("id") or "")
+                with SCAN_STATE_LOCK:
+                    item = next((u for u in _SCAN_RESULTS.get("unimported_series") or [] if u["id"] == unimp_id), None)
+                if not item:
+                    self._send_json({"error": "Unimported series folder not found. Run a fresh scan."}, status=404)
+                    return
+                jid = submit_job(
+                    "reconcile_unimported_series",
+                    f"Reconcile & Prune: {item['folder_name']}",
+                    lambda j, it=dict(item): _run_reconcile_unimported_series(j, it),
+                    {"item": dict(item)},
                 )
                 self._send_json({"job_id": jid})
                 return
@@ -5103,7 +6781,12 @@ class SonarrCompanionHandler(http.server.BaseHTTPRequestHandler):
 
             # Quarantine Manager
             if path == "/api/quarantine/purge":
-                self._send_json(purge_quarantine_item(str(body.get("id") or "")))
+                if body.get("all"):
+                    self._send_json(purge_all_quarantine_items(clean_missing_only=False))
+                elif body.get("clean_missing_only"):
+                    self._send_json(purge_all_quarantine_items(clean_missing_only=True))
+                else:
+                    self._send_json(purge_quarantine_item(str(body.get("id") or "")))
                 return
 
             if path == "/api/quarantine/restore":
@@ -5125,16 +6808,52 @@ class SonarrCompanionHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json({"job_id": jid})
                 return
 
+            if path == "/api/maintenance/consolidate_free_space":
+                res = start_free_space_consolidation(str(body.get("drive") or ""), trigger_source="manual")
+                self._send_json(res, status=200 if res.get("ok") else 400)
+                return
+
             if path == "/api/maintenance/elevate":
                 self._send_json(restart_as_admin())
                 return
 
-            # Cross-App Peer Scan Notification (Radarr Companion -> Sonarr Companion)
+            if path == "/api/maintenance/repair_episodes":
+                repair_all = bool(body.get("all", False))
+                rep_id = str(body.get("id") or "")
+                with SCAN_STATE_LOCK:
+                    all_mal = list(_SCAN_RESULTS.get("malformed_episodes") or [])
+                if repair_all:
+                    selected = all_mal
+                else:
+                    selected = [m for m in all_mal if m["id"] == rep_id]
+                if not selected:
+                    self._send_json({"queued": 0, "message": "No mangled or misplaced episodes to repair."})
+                    return
+                jid = submit_job(
+                    "repair_episodes",
+                    f"Repair {len(selected)} Mangled/Misplaced Episode(s)",
+                    lambda j, its=list(selected): _run_repair_episodes(j, its),
+                    {"items": list(selected)},
+                )
+                self._send_json({"job_id": jid, "queued": len(selected)})
+                return
+
+            if path == "/api/maintenance/run_full_library":
+                jid = submit_job(
+                    "full_library_maintenance",
+                    "Full Library Maintenance Sweep",
+                    lambda j: _run_full_library_maintenance(j),
+                    {},
+                )
+                self._send_json({"job_id": jid})
+                return
+
+            # Cross-App Peer Scan & Disk-Op Notification (Radarr Companion -> Sonarr Companion)
             if path == "/api/peer/scan_notify":
                 ev = str(body.get("event") or "").strip().lower()
                 peer_app = str(body.get("app") or PEER_APP_NAME)
-                if ev == "scan_finished":
-                    LOGGER.info("Received scan completion signal from %s; waking any waiting disk scan.", peer_app)
+                if ev in {"scan_finished", "disk_op_done"}:
+                    LOGGER.info("Received '%s' signal from %s; waking any waiting disk job.", ev, peer_app)
                     PEER_WAKE_EVENT.set()
                 elif ev == "scan_started":
                     LOGGER.info("Peer %s started a disk scan.", peer_app)
@@ -5185,13 +6904,33 @@ def _run_scan_job(job_id: str) -> Dict[str, Any]:
         update_job(job_id, progress=5, message="Starting multi-drive scan...")
         res = run_full_scan(job_id=job_id)
         st = res["stats"]
+        maint_note = ""
+        try:
+            cfg_now = load_config(include_secrets=False)
+            if cfg_now.get("auto_run_library_maintenance", False):
+                has_actionable = bool(
+                    res.get("stale_season_folders")
+                    or res.get("malformed_episodes")
+                    or any(u.get("status") == "duplicate_series_folder" for u in (res.get("unimported_series") or []))
+                    or any(not e.get("sonarr_tracked") for e in (res.get("empty_folders") or []))
+                )
+                if has_actionable:
+                    update_job(job_id, progress=82, message="Auto-running Full Library Maintenance...")
+                    m_res = _run_full_library_maintenance(job_id, rescan_after=True)
+                    maint_note = f" | Maintenance: {m_res.get('summary', 'done')}"
+                    with SCAN_STATE_LOCK:
+                        st = dict(_SCAN_RESULTS["stats"])
+        except Exception as exc:
+            LOGGER.warning("Auto library maintenance after scan failed: %s", exc)
         return {
             "stats": st,
             "message": (
                 f"Scanned {st['video_files_scanned']} video(s): {st['duplicate_groups']} duplicate(s), "
-                f"{st['stranded_items']} stranded, {st['empty_folders']} empty/stale folder(s), "
-                f"{st.get('stale_season_folders', 0)} stale season folder(s) with video, "
-                f"{st.get('intake_purged', 0)} empty intake folder(s) auto-purged."
+                f"{st['stranded_items']} stranded, {st.get('unimported_series', 0)} unimported root series, "
+                f"{st['empty_folders']} empty/stale folder(s), "
+                f"{st.get('stale_season_folders', 0)} redundant season/structure item(s), "
+                f"{st.get('malformed_episodes', 0)} mangled/wrong-season episode(s), "
+                f"{st.get('intake_purged', 0)} empty intake folder(s) auto-purged.{maint_note}"
             ),
         }
     finally:
@@ -5242,23 +6981,282 @@ def _queue_stranded_item(item: Dict[str, Any]) -> Dict[str, Any]:
     return {"deferred": False, "job_id": jid}
 
 
-def _run_rescue_stale_season(job_id: str, item: Dict[str, Any], prune_after: bool = True) -> Dict[str, Any]:
+def _is_candidate_better_than_existing(cand_path: str, existing_path: str, series_obj: Optional[Dict[str, Any]] = None) -> bool:
+    """Compares two episode files using Sonarr Quality Profile + Custom Formats (when available) or MediaInfo score."""
+    cfg = load_config(include_secrets=False)
+    use_qp = bool(cfg.get("use_sonarr_quality_profiles", True))
+    q_cand = inspect_video_quality(cand_path, use_mediainfo=True)
+    q_exist = inspect_video_quality(existing_path, use_mediainfo=True)
+
+    assigned_qp = None
+    if use_qp and series_obj and series_obj.get("qualityProfileId") is not None:
+        qp_id = int(series_obj["qualityProfileId"])
+        assigned_qp = next(
+            (p for p in (_SONARR_CACHE.get("quality_profiles") or []) if isinstance(p, dict) and p.get("id") == qp_id),
+            None,
+        )
+    if assigned_qp is not None:
+        cfs = list(_SONARR_CACHE.get("custom_formats") or [])
+        ev_c = evaluate_sonarr_profile_and_cfs(cand_path, q_cand, q_cand["size_bytes"], assigned_qp, cfs)
+        ev_e = evaluate_sonarr_profile_and_cfs(existing_path, q_exist, q_exist["size_bytes"], assigned_qp, cfs)
+        key_c = (
+            1 if (ev_c and ev_c["allowed"]) else 0,
+            int(ev_c["rank_index"]) if ev_c else -1,
+            1 if (ev_c and ev_c["meets_min_format_score"]) else 0,
+            int(ev_c["total_cf_score"]) if ev_c else 0,
+            0,  # existing canonical copy wins exact ties
+            int(q_cand["score"]),
+            int(q_cand["size_bytes"]),
+        )
+        key_e = (
+            1 if (ev_e and ev_e["allowed"]) else 0,
+            int(ev_e["rank_index"]) if ev_e else -1,
+            1 if (ev_e and ev_e["meets_min_format_score"]) else 0,
+            int(ev_e["total_cf_score"]) if ev_e else 0,
+            1,
+            int(q_exist["score"]),
+            int(q_exist["size_bytes"]),
+        )
+        return key_c > key_e
+
+    return (int(q_cand["score"]), 0, int(q_cand["size_bytes"])) > (int(q_exist["score"]), 1, int(q_exist["size_bytes"]))
+
+
+def import_unimported_series_to_sonarr(item: Dict[str, Any], options: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Looks up an unimported series folder in Sonarr and adds it at its root folder & path."""
+    opts = options if isinstance(options, dict) else {}
+    folder_name = str(item.get("folder_name") or "").strip()
+    create_dir = bool(item.get("create_dir", False))
+    series_path = norm_path(str(item.get("path") or "")) if item.get("path") else ""
+    root_folder = norm_path(str(opts.get("root_folder") or item.get("root_folder") or (os.path.dirname(series_path) if series_path else "")))
+    if not create_dir and (not folder_name or not series_path or not os.path.isdir(series_path)):
+        raise ValueError(f"Series folder does not exist on disk: {series_path}")
+    if not root_folder:
+        raise ValueError("Root folder path is required.")
+
+    clean_q, year_val = clean_series_folder_title(folder_name)
+    lookup_query = str(opts.get("query") or "").strip() or clean_q or folder_name
+    req_tvdb_id = opts.get("tvdb_id")
+
+    results = sonarr_request(f"/api/v3/series/lookup?term={urllib.parse.quote(lookup_query)}") or []
+    if not results and req_tvdb_id:
+        results = sonarr_request(f"/api/v3/series/lookup?term=tvdb:{int(req_tvdb_id)}") or []
+    if not results:
+        raise ValueError(f"Sonarr lookup found no matching TV series for '{lookup_query}'.")
+
+    best = results[0]
+    if req_tvdb_id is not None and str(req_tvdb_id).strip() != "":
+        req_tvdb_int = int(req_tvdb_id)
+        for cand in results:
+            if cand.get("tvdbId") == req_tvdb_int:
+                best = cand
+                break
+    elif year_val:
+        for cand in results:
+            if cand.get("year") == year_val:
+                best = cand
+                break
+
+    existing_id = best.get("id")
+    if existing_id:
+        raise ValueError(f"'{best.get('title')}' is already registered in Sonarr (ID {existing_id}). Use Reconcile & Prune instead.")
+
+    suggested_folder = format_sonarr_series_folder_name(str(best.get("title") or folder_name), best.get("year"), best.get("tvdbId"))
+    if create_dir:
+        series_path = norm_path(os.path.join(root_folder, suggested_folder))
+        os.makedirs(_win_long_path(series_path), exist_ok=True)
+    elif bool(opts.get("rename_folder", False)) and suggested_folder:
+        new_series_path = norm_path(os.path.join(root_folder, suggested_folder))
+        if norm_key(new_series_path) != norm_key(series_path):
+            if os.path.exists(_win_long_path(new_series_path)):
+                raise ValueError(
+                    f"Target folder '{suggested_folder}' already exists in {root_folder}. "
+                    "Uncheck 'Rename folder' or use Reconcile & Prune to merge into it."
+                )
+            os.rename(_win_long_path(series_path), _win_long_path(new_series_path))
+            series_path = new_series_path
+
+    qps = _SONARR_CACHE.get("quality_profiles") or sonarr_request("/api/v3/qualityprofile") or []
+    if opts.get("quality_profile_id") is not None and str(opts.get("quality_profile_id")).strip() != "":
+        qp_id = int(opts["quality_profile_id"])
+    else:
+        qp_id = qps[0]["id"] if qps else 1
+
+    monitor_mode = str(opts.get("monitor_mode") or "all").strip()
+    valid_monitors = {"all", "future", "missing", "existing", "firstSeason", "lastSeason", "pilot", "none"}
+    if monitor_mode not in valid_monitors:
+        monitor_mode = "all"
+    series_type = str(opts.get("series_type") or best.get("seriesType") or "standard").strip().lower()
+    if series_type not in {"standard", "daily", "anime"}:
+        series_type = "standard"
+
+    payload = {
+        "title": best.get("title"),
+        "tvdbId": best.get("tvdbId"),
+        "qualityProfileId": qp_id,
+        "rootFolderPath": root_folder,
+        "path": series_path,
+        "monitored": monitor_mode != "none",
+        "seasonFolder": True,
+        "seriesType": series_type,
+        "addOptions": {
+            "monitor": monitor_mode,
+            "searchForMissingEpisodes": False,
+            "ignoreEpisodesWithFiles": False,
+        },
+    }
+    created = sonarr_request("/api/v3/series", method="POST", payload=payload)
+    new_id = created.get("id") if isinstance(created, dict) else None
+    if new_id:
+        trigger_sonarr_rescan_and_rename(int(new_id))
+        try:
+            _SONARR_CACHE["series"] = sonarr_request("/api/v3/series") or _SONARR_CACHE.get("series") or []
+        except Exception:
+            pass
+
+    if item.get("id"):
+        with SCAN_STATE_LOCK:
+            _SCAN_RESULTS["unimported_series"] = [
+                u for u in (_SCAN_RESULTS.get("unimported_series") or []) if u["id"] != item["id"]
+            ]
+            _SCAN_RESULTS["stats"]["unimported_series"] = len(_SCAN_RESULTS.get("unimported_series") or [])
+
+    return {
+        "ok": True,
+        "series_id": new_id,
+        "title": best.get("title") or folder_name,
+        "path": series_path,
+        "message": f"Imported '{best.get('title') or folder_name}' into Sonarr (ID {new_id}) and triggered Rescan & Rename.",
+    }
+
+
+def _run_reconcile_unimported_series(job_id: str, item: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Reconciles a duplicate/extra series folder against its tracked Sonarr series folder:
+    - Compares duplicate episodes (keeps best candidate, quarantines inferior fallout),
+    - Moves & renames unique episodes into Sonarr's canonical season folders,
+    - Quarantines leftovers and prunes the emptied extra folder.
+    """
+    src_dir = norm_path(str(item.get("path") or ""))
+    target_series_dir = norm_path(str(item.get("matched_series_path") or ""))
+    series_id = item.get("matched_series_id")
+    if not target_series_dir or not os.path.isdir(src_dir):
+        raise ValueError("Matched Sonarr series path is missing or source folder no longer exists.")
+
+    series_obj = next((s for s in (_SONARR_CACHE.get("series") or []) if s.get("id") == series_id), None)
+
+    existing_eps: Dict[str, str] = {}
+    if os.path.isdir(target_series_dir):
+        for rroot, _, rfns in os.walk(target_series_dir):
+            for rfn in rfns:
+                rfp = norm_path(os.path.join(rroot, rfn))
+                if os.path.splitext(rfn)[1].lower() in VIDEO_EXTENSIONS and not is_sample_video_file(rfp):
+                    existing_eps.setdefault(parse_episode_metadata(rfp)["key"], rfp)
+
+    src_videos: List[str] = []
+    for sroot, _, sfns in os.walk(src_dir):
+        for sfn in sfns:
+            sfp = norm_path(os.path.join(sroot, sfn))
+            if os.path.splitext(sfn)[1].lower() in VIDEO_EXTENSIONS and not is_sample_video_file(sfp):
+                src_videos.append(sfp)
+
+    moved = 0
+    promoted = 0
+    quarantined = 0
+    total = max(1, len(src_videos))
+    for idx, sfp in enumerate(src_videos):
+        check_job_cancelled(job_id)
+        if not os.path.exists(sfp):
+            continue
+        if is_file_locked(sfp):
+            raise OSError(f"File is locked: {os.path.basename(sfp)}")
+        ep_meta = parse_episode_metadata(sfp)
+        ext = os.path.splitext(sfp)[1].lower()
+        qual = inspect_video_quality(sfp, use_mediainfo=True)
+        t_season = format_season_folder(ep_meta.get("season"))
+        t_name = format_sonarr_episode_name(series_obj, ep_meta, qual["quality_label"], ext)
+        t_path = norm_path(os.path.join(target_series_dir, t_season, t_name))
+
+        existing_fp = existing_eps.get(ep_meta["key"])
+        if existing_fp and os.path.exists(existing_fp):
+            if _is_candidate_better_than_existing(sfp, existing_fp, series_obj):
+                quarantine_path(existing_fp, reason=f"Inferior duplicate replaced during reconcile: {item['folder_name']}")
+                safe_move_file(sfp, t_path, cancel_check=lambda: check_job_cancelled(job_id))
+                _move_matching_subtitles(sfp, t_path)
+                existing_eps[ep_meta["key"]] = t_path
+                promoted += 1
+            else:
+                quarantine_path(sfp, reason=f"Inferior duplicate in extra folder: {item['folder_name']}")
+                quarantined += 1
+        else:
+            safe_move_file(sfp, t_path, cancel_check=lambda: check_job_cancelled(job_id))
+            _move_matching_subtitles(sfp, t_path)
+            existing_eps[ep_meta["key"]] = t_path
+            moved += 1
+        update_job(job_id, progress=10 + ((idx + 1) / total) * 70, message=f"Reconciled {idx + 1}/{total}: {os.path.basename(sfp)}")
+
+    rem_vids = 0
+    if os.path.isdir(src_dir):
+        for rroot, _, rfns in os.walk(src_dir):
+            for rfn in rfns:
+                rfp = norm_path(os.path.join(rroot, rfn))
+                if os.path.splitext(rfn)[1].lower() in VIDEO_EXTENSIONS and not is_sample_video_file(rfp):
+                    rem_vids += 1
+        if rem_vids == 0:
+            for rroot, _, rfns in os.walk(src_dir):
+                for rfn in rfns:
+                    try:
+                        quarantine_path(norm_path(os.path.join(rroot, rfn)), reason=f"Leftover in pruned extra folder: {item['folder_name']}")
+                    except Exception:
+                        pass
+            shutil.rmtree(src_dir, ignore_errors=True)
+
+    if series_id:
+        trigger_sonarr_rescan_and_rename(int(series_id))
+
+    with SCAN_STATE_LOCK:
+        _SCAN_RESULTS["unimported_series"] = [
+            u for u in (_SCAN_RESULTS.get("unimported_series") or []) if u["id"] != item["id"]
+        ]
+        _SCAN_RESULTS["stats"]["unimported_series"] = len(_SCAN_RESULTS.get("unimported_series") or [])
+
+    return {
+        "moved": moved,
+        "promoted": promoted,
+        "quarantined": quarantined,
+        "message": f"Reconciled {item['folder_name']}: {moved} moved, {promoted} upgraded, {quarantined} inferior quarantined, folder pruned.",
+    }
+
+
+def _run_rescue_stale_season(
+    job_id: str,
+    item: Dict[str, Any],
+    prune_after: bool = True,
+    resolve_duplicates: bool = True,
+) -> Dict[str, Any]:
     stale_dir = norm_path(item["path"])
     missing_eps = list(item.get("missing_episodes") or [])
+    dup_eps = list(item.get("duplicate_episodes") or [])
     series_id = item.get("series_id")
-    moved = 0
-    total = max(1, len(missing_eps))
+    series_obj = next((s for s in (_SONARR_CACHE.get("series") or []) if s.get("id") == series_id), None) if series_id else None
 
-    for idx, ep in enumerate(missing_eps):
+    moved = 0
+    upgraded = 0
+    quarantined_dups = 0
+    total = max(1, len(missing_eps) + (len(dup_eps) if resolve_duplicates else 0))
+    step_idx = 0
+
+    for ep in missing_eps:
         check_job_cancelled(job_id)
         src = norm_path(ep["src_path"])
         dst = norm_path(ep["target_path"])
         if not os.path.exists(src):
+            step_idx += 1
             continue
         if is_file_locked(src):
             raise OSError(f"File is locked and cannot be moved right now: {os.path.basename(src)}")
 
-        def _prog(done_b: int, total_b: int, i=idx, fn=ep["filename"]):
+        def _prog(done_b: int, total_b: int, i=step_idx, fn=ep["filename"]):
             base_pct = (i / total) * 75.0
             span = 75.0 / total
             pct = base_pct + (span * (done_b / total_b) if total_b > 0 else span)
@@ -5267,24 +7265,64 @@ def _run_rescue_stale_season(job_id: str, item: Dict[str, Any], prune_after: boo
         safe_move_file(src, dst, progress_cb=_prog, cancel_check=lambda: check_job_cancelled(job_id))
         _move_matching_subtitles(src, dst)
         moved += 1
+        step_idx += 1
 
-    # Check if any non-sample video files remain in the stale folder before pruning
+    if resolve_duplicates:
+        for ep in dup_eps:
+            check_job_cancelled(job_id)
+            src = norm_path(ep["src_path"])
+            existing_fp = norm_path(str(ep.get("existing_path") or ""))
+            dst = norm_path(ep["target_path"])
+            if not os.path.exists(src):
+                step_idx += 1
+                continue
+            if is_file_locked(src) or (existing_fp and os.path.exists(existing_fp) and is_file_locked(existing_fp)):
+                raise OSError(f"File is locked and cannot be reconciled right now: {os.path.basename(src)}")
+            update_job(job_id, progress=min(78.0, (step_idx / total) * 75.0), message=f"Comparing duplicate {ep['filename']}...")
+            if existing_fp and os.path.exists(existing_fp):
+                if _is_candidate_better_than_existing(src, existing_fp, series_obj):
+                    quarantine_path(existing_fp, reason=f"Inferior duplicate replaced from redundant season {item['name']}")
+                    safe_move_file(src, dst, cancel_check=lambda: check_job_cancelled(job_id))
+                    _move_matching_subtitles(src, dst)
+                    upgraded += 1
+                else:
+                    quarantine_path(src, reason=f"Inferior duplicate in redundant season {item['name']}")
+                    quarantined_dups += 1
+            else:
+                safe_move_file(src, dst, cancel_check=lambda: check_job_cancelled(job_id))
+                _move_matching_subtitles(src, dst)
+                moved += 1
+            step_idx += 1
+
+    allow_prune_dir = bool(item.get("prune_dir", True)) and item.get("kind") != "loose_root_files" and (
+        norm_key(stale_dir) != norm_key(str(item.get("series_path") or ""))
+    )
+
     remaining_videos = 0
-    if os.path.isdir(stale_dir):
+    if allow_prune_dir and os.path.isdir(stale_dir):
         for root, _, fns in os.walk(stale_dir):
             for fn in fns:
                 fp = norm_path(os.path.join(root, fn))
                 if os.path.splitext(fn)[1].lower() in VIDEO_EXTENSIONS and not is_sample_video_file(fp):
                     remaining_videos += 1
+    elif not allow_prune_dir and os.path.isdir(stale_dir):
+        # For loose root files, only count remaining video files directly in the series root
+        try:
+            for entry in os.scandir(stale_dir):
+                if entry.is_file(follow_symlinks=False):
+                    if os.path.splitext(entry.name)[1].lower() in VIDEO_EXTENSIONS and not is_sample_video_file(entry.path):
+                        remaining_videos += 1
+        except OSError:
+            pass
 
     pruned = False
-    if prune_after and remaining_videos == 0 and os.path.isdir(stale_dir):
-        update_job(job_id, progress=85, message="Quarantining leftovers and removing stale folder...")
+    if prune_after and allow_prune_dir and remaining_videos == 0 and os.path.isdir(stale_dir):
+        update_job(job_id, progress=85, message="Quarantining leftovers and removing redundant season folder...")
         for root, _, fns in os.walk(stale_dir):
             for fn in fns:
                 fp = norm_path(os.path.join(root, fn))
                 try:
-                    quarantine_path(fp, reason=f"Leftover file in pruned stale season folder: {item['name']}")
+                    quarantine_path(fp, reason=f"Leftover file in pruned redundant season folder: {item['name']}")
                 except Exception:
                     pass
         try:
@@ -5294,8 +7332,8 @@ def _run_rescue_stale_season(job_id: str, item: Dict[str, Any], prune_after: boo
             pass
 
     if series_id:
-        update_job(job_id, progress=95, message="Triggering Sonarr RescanSeries...")
-        trigger_sonarr_rescan(int(series_id))
+        update_job(job_id, progress=95, message="Triggering Sonarr RescanSeries & Rename...")
+        trigger_sonarr_rescan_and_rename(int(series_id))
 
     with SCAN_STATE_LOCK:
         if pruned or remaining_videos == 0:
@@ -5311,12 +7349,169 @@ def _run_rescue_stale_season(job_id: str, item: Dict[str, Any], prune_after: boo
         _SCAN_RESULTS["stats"]["stale_season_folders"] = len(_SCAN_RESULTS.get("stale_season_folders") or [])
 
     if pruned:
-        msg = f"Moved & renamed {moved} missing episode(s) and pruned stale folder {item['name']}."
+        msg = (
+            f"Consolidated {item['name']}: {moved} moved, {upgraded} upgraded, "
+            f"{quarantined_dups} inferior quarantined, and redundant folder pruned."
+        )
     elif remaining_videos > 0:
-        msg = f"Moved & renamed {moved} missing episode(s); {remaining_videos} duplicate video(s) left in {item['name']} (resolve via Duplicates tab)."
+        msg = f"Moved {moved} missing episode(s); {remaining_videos} video(s) left in {item['name']}."
     else:
-        msg = f"Moved & renamed {moved} missing episode(s) from {item['name']}."
-    return {"moved": moved, "pruned": pruned, "remaining_videos": remaining_videos, "message": msg}
+        msg = f"Moved & renamed {moved} episode(s) ({upgraded} upgraded, {quarantined_dups} inferior quarantined) from {item['name']}."
+    return {"moved": moved, "upgraded": upgraded, "quarantined": quarantined_dups, "pruned": pruned, "remaining_videos": remaining_videos, "message": msg}
+
+
+def _run_repair_episodes(job_id: str, items: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Repairs mangled '- F...' filenames and wrong-season episode placements."""
+    repaired = 0
+    upgraded = 0
+    quarantined = 0
+    repaired_ids: Set[str] = set()
+    touched_series_ids: Set[int] = set()
+    total = max(1, len(items))
+
+    for idx, item in enumerate(items):
+        check_job_cancelled(job_id)
+        src = norm_path(str(item.get("src_path") or ""))
+        series_path = norm_path(str(item.get("series_path") or ""))
+        series_id = item.get("series_id")
+        series_obj = next((s for s in (_SONARR_CACHE.get("series") or []) if s.get("id") == series_id), None) if series_id else None
+        if not src or not os.path.exists(_win_long_path(src)):
+            repaired_ids.add(str(item.get("id") or ""))
+            continue
+        if is_file_locked(src):
+            LOGGER.warning("Skipping locked file during episode repair: %s", src)
+            continue
+        ep_meta = parse_episode_metadata(src)
+        ext = os.path.splitext(src)[1].lower()
+        qual = inspect_video_quality(src, use_mediainfo=True)
+        t_season = format_season_folder(ep_meta.get("season")) if ep_meta.get("season") is not None else os.path.basename(os.path.dirname(src))
+        t_season_dir = norm_path(os.path.join(series_path, t_season)) if series_path else os.path.dirname(src)
+        t_name = format_sonarr_episode_name(series_obj, ep_meta, qual["quality_label"], ext, max_dir_len=len(t_season_dir))
+        dst = norm_path(os.path.join(t_season_dir, t_name))
+
+        existing_fp = norm_path(str(item.get("existing_target") or ""))
+        if not existing_fp and os.path.exists(_win_long_path(dst)) and norm_key(dst) != norm_key(src):
+            existing_fp = dst
+
+        if existing_fp and os.path.exists(_win_long_path(existing_fp)) and norm_key(existing_fp) != norm_key(src):
+            if _is_candidate_better_than_existing(src, existing_fp, series_obj):
+                quarantine_path(existing_fp, reason="Inferior duplicate replaced during episode repair")
+                safe_move_file(src, dst, cancel_check=lambda: check_job_cancelled(job_id))
+                _move_matching_subtitles(src, dst)
+                upgraded += 1
+            else:
+                quarantine_path(src, reason="Inferior mangled/misplaced duplicate quarantined during repair")
+                quarantined += 1
+        elif norm_key(src) != norm_key(dst):
+            safe_move_file(src, dst, cancel_check=lambda: check_job_cancelled(job_id))
+            _move_matching_subtitles(src, dst)
+            repaired += 1
+
+        repaired_ids.add(str(item.get("id") or ""))
+        if series_id:
+            touched_series_ids.add(int(series_id))
+        update_job(job_id, progress=10 + ((idx + 1) / total) * 80, message=f"Repaired {idx + 1}/{total}: {os.path.basename(src)}")
+
+    for sid in touched_series_ids:
+        trigger_sonarr_rescan_and_rename(sid)
+
+    with SCAN_STATE_LOCK:
+        _SCAN_RESULTS["malformed_episodes"] = [
+            m for m in (_SCAN_RESULTS.get("malformed_episodes") or []) if m["id"] not in repaired_ids
+        ]
+        _SCAN_RESULTS["stats"]["malformed_episodes"] = len(_SCAN_RESULTS.get("malformed_episodes") or [])
+
+    return {
+        "repaired": repaired,
+        "upgraded": upgraded,
+        "quarantined": quarantined,
+        "message": f"Repaired {repaired} episode(s), upgraded {upgraded}, quarantined {quarantined} inferior duplicate(s).",
+    }
+
+
+def _run_full_library_maintenance(job_id: str, rescan_after: bool = True) -> Dict[str, Any]:
+    """
+    Unified one-click Full Library Maintenance sweep:
+    1. Consolidates & prunes redundant season folders, loose root episodes & nested release folders,
+    2. Repairs mangled '- F...' filenames & wrong-season episode placements,
+    3. Reconciles & prunes duplicate series folders against tracked Sonarr series,
+    4. Prunes eligible non-tracked empty folders,
+    5. Purges expired Quarantine items when retention > 0,
+    6. Leaves unknown NOT IN SONARR shows untouched for user import.
+    """
+    with SCAN_STATE_LOCK:
+        has_scan = bool(_SCAN_RESULTS.get("last_scan_at"))
+    if not has_scan:
+        update_job(job_id, progress=5, message="Running library scan before maintenance...")
+        run_full_scan(job_id=job_id)
+
+    with SCAN_STATE_LOCK:
+        stale_list = list(_SCAN_RESULTS.get("stale_season_folders") or [])
+        malformed_list = list(_SCAN_RESULTS.get("malformed_episodes") or [])
+        dup_series_list = [u for u in (_SCAN_RESULTS.get("unimported_series") or []) if u.get("status") == "duplicate_series_folder"]
+        empty_paths = [e["path"] for e in (_SCAN_RESULTS.get("empty_folders") or []) if not e.get("sonarr_tracked")]
+
+    stale_done = 0
+    for idx, item in enumerate(stale_list):
+        check_job_cancelled(job_id)
+        update_job(job_id, progress=15 + (idx / max(1, len(stale_list))) * 20, message=f"Consolidating {item['name']}...")
+        try:
+            _run_rescue_stale_season(job_id, item, prune_after=True, resolve_duplicates=True)
+            stale_done += 1
+        except Exception as exc:
+            LOGGER.warning("Maintenance skipped stale folder '%s': %s", item.get("name"), exc)
+
+    repaired_cnt = 0
+    if malformed_list:
+        check_job_cancelled(job_id)
+        update_job(job_id, progress=40, message=f"Repairing {len(malformed_list)} mangled/wrong-season episode(s)...")
+        try:
+            r_out = _run_repair_episodes(job_id, malformed_list)
+            repaired_cnt = int(r_out.get("repaired", 0)) + int(r_out.get("upgraded", 0)) + int(r_out.get("quarantined", 0))
+        except Exception as exc:
+            LOGGER.warning("Maintenance episode repair error: %s", exc)
+
+    reconciled_cnt = 0
+    for idx, u_item in enumerate(dup_series_list):
+        check_job_cancelled(job_id)
+        update_job(job_id, progress=55 + (idx / max(1, len(dup_series_list))) * 20, message=f"Reconciling {u_item['folder_name']}...")
+        try:
+            _run_reconcile_unimported_series(job_id, u_item)
+            reconciled_cnt += 1
+        except Exception as exc:
+            LOGGER.warning("Maintenance skipped duplicate series '%s': %s", u_item.get("folder_name"), exc)
+
+    pruned_empty_cnt = 0
+    if empty_paths:
+        check_job_cancelled(job_id)
+        update_job(job_id, progress=78, message=f"Pruning {len(empty_paths)} empty folder(s)...")
+        try:
+            p_out = _run_prune_empty(job_id, empty_paths)
+            pruned_empty_cnt = int(p_out.get("pruned", 0))
+        except Exception as exc:
+            LOGGER.warning("Maintenance empty folder prune error: %s", exc)
+
+    q_out = purge_expired_quarantine_items()
+    q_purged = int(q_out.get("purged", 0))
+
+    if rescan_after:
+        update_job(job_id, progress=88, message="Refreshing scan results after maintenance...")
+        run_full_scan(job_id=job_id)
+
+    summary = (
+        f"{stale_done} structure item(s) consolidated, {repaired_cnt} episode(s) repaired, "
+        f"{reconciled_cnt} duplicate series folder(s) reconciled, {pruned_empty_cnt} empty folder(s) pruned"
+        + (f", {q_purged} expired quarantine item(s) purged" if q_purged else "")
+    )
+    return {
+        "stale_consolidated": stale_done,
+        "episodes_repaired": repaired_cnt,
+        "duplicate_series_reconciled": reconciled_cnt,
+        "empty_pruned": pruned_empty_cnt,
+        "quarantine_purged": q_purged,
+        "summary": summary,
+        "message": f"Full Library Maintenance complete: {summary}.",
+    }
 
 
 def _run_prune_empty(job_id: str, paths: List[str]) -> Dict[str, Any]:
@@ -5509,7 +7704,8 @@ def _focus_existing_browser_window(title_keyword: str = APP_NAME) -> bool:
                 if length > 0:
                     buf = ctypes.create_unicode_buffer(length + 1)
                     user32.GetWindowTextW(hwnd, buf, length + 1)
-                    if needle in buf.value.lower():
+                    low = buf.value.lower()
+                    if needle in low and "log console" not in low:
                         found_hwnds.append(hwnd)
                         return False
             return True
@@ -5539,11 +7735,12 @@ def _open_dashboard_tab(url: str) -> None:
         LOGGER.warning("Could not open browser tab automatically: %s", exc)
 
 
-def _open_or_reuse_dashboard_tab(url: str, wait_seconds: float = 2.8) -> None:
+def _open_or_reuse_dashboard_tab(url: str, wait_seconds: float = 3.8) -> None:
     """
     Waits briefly for an already-open dashboard tab to reconnect and auto-refresh.
     If an existing tab reconnects, focuses its browser window instead of opening a duplicate tab.
     """
+    _focus_existing_browser_window(APP_NAME)
     if _CLIENT_CONNECTED_EVENT.wait(timeout=wait_seconds):
         LOGGER.info("Reused and refreshed existing browser tab for %s (skipped opening duplicate tab).", APP_NAME)
         _focus_existing_browser_window(APP_NAME)
@@ -5551,12 +7748,485 @@ def _open_or_reuse_dashboard_tab(url: str, wait_seconds: float = 2.8) -> None:
     if _SHUTDOWN_EVENT.is_set():
         return
     try:
-        opened = webbrowser.open_new_tab(url)
+        opened = webbrowser.open(url, new=2)
         if not opened and os.name == "nt":
             os.startfile(url)
         LOGGER.info("Opened dashboard in default browser: %s", url)
     except Exception as exc:
         LOGGER.warning("Could not open browser tab automatically: %s", exc)
+
+
+# --- Windows Notification Area (System Tray) & Log Console Controller ---
+_TRAY_GLYPHS = {
+    "R": [
+        "1111100",
+        "1100110",
+        "1100011",
+        "1100110",
+        "1111100",
+        "1101100",
+        "1100110",
+        "1100011",
+        "1100011",
+    ],
+    "S": [
+        "0111110",
+        "1100011",
+        "1100000",
+        "0111100",
+        "0001110",
+        "0000011",
+        "0000011",
+        "1100011",
+        "0111110",
+    ],
+    "P": [
+        "1111100",
+        "1100110",
+        "1100011",
+        "1100110",
+        "1111100",
+        "1100000",
+        "1100000",
+        "1100000",
+        "1100000",
+    ],
+}
+
+
+def _create_brand_hicon(bg_rgb: Tuple[int, int, int], fg_rgb: Tuple[int, int, int], letter: str) -> Any:
+    """Creates a 32x32 32-bit ARGB Win32 HICON with a rounded brand badge and bold letter."""
+    if os.name != "nt":
+        return None
+    try:
+        wintypes = ctypes.wintypes
+        user32 = ctypes.windll.user32
+        gdi32 = ctypes.windll.gdi32
+
+        class BITMAPINFOHEADER(ctypes.Structure):
+            _fields_ = [
+                ("biSize", wintypes.DWORD),
+                ("biWidth", wintypes.LONG),
+                ("biHeight", wintypes.LONG),
+                ("biPlanes", wintypes.WORD),
+                ("biBitCount", wintypes.WORD),
+                ("biCompression", wintypes.DWORD),
+                ("biSizeImage", wintypes.DWORD),
+                ("biXPelsPerMeter", wintypes.LONG),
+                ("biYPelsPerMeter", wintypes.LONG),
+                ("biClrUsed", wintypes.DWORD),
+                ("biClrImportant", wintypes.DWORD),
+            ]
+
+        class ICONINFO(ctypes.Structure):
+            _fields_ = [
+                ("fIcon", wintypes.BOOL),
+                ("xHotspot", wintypes.DWORD),
+                ("yHotspot", wintypes.DWORD),
+                ("hbmMask", wintypes.HBITMAP),
+                ("hbmColor", wintypes.HBITMAP),
+            ]
+
+        gdi32.CreateDIBSection.argtypes = [
+            wintypes.HDC, ctypes.c_void_p, wintypes.UINT,
+            ctypes.POINTER(ctypes.c_void_p), wintypes.HANDLE, wintypes.DWORD,
+        ]
+        gdi32.CreateDIBSection.restype = wintypes.HBITMAP
+        gdi32.CreateBitmap.argtypes = [ctypes.c_int, ctypes.c_int, wintypes.UINT, wintypes.UINT, ctypes.c_void_p]
+        gdi32.CreateBitmap.restype = wintypes.HBITMAP
+        gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+        gdi32.DeleteObject.restype = wintypes.BOOL
+        user32.CreateIconIndirect.argtypes = [ctypes.POINTER(ICONINFO)]
+        user32.CreateIconIndirect.restype = wintypes.HICON
+
+        size = 32
+        bmi = BITMAPINFOHEADER()
+        bmi.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+        bmi.biWidth = size
+        bmi.biHeight = -size
+        bmi.biPlanes = 1
+        bmi.biBitCount = 32
+        bmi.biCompression = 0
+
+        bits_ptr = ctypes.c_void_p()
+        hbm_color = gdi32.CreateDIBSection(None, ctypes.byref(bmi), 0, ctypes.byref(bits_ptr), None, 0)
+        if not hbm_color or not bits_ptr.value:
+            return None
+
+        br, bg, bb = bg_rgb
+        fr, fg, fb = fg_rgb
+        buf = bytearray(size * size * 4)
+        radius = 6
+        for y in range(size):
+            for x in range(size):
+                dx = max(radius - x, x - (size - 1 - radius), 0)
+                dy = max(radius - y, y - (size - 1 - radius), 0)
+                if dx * dx + dy * dy <= radius * radius:
+                    idx = (y * size + x) * 4
+                    buf[idx] = bb
+                    buf[idx + 1] = bg
+                    buf[idx + 2] = br
+                    buf[idx + 3] = 255
+
+        glyph = _TRAY_GLYPHS.get(str(letter).upper(), _TRAY_GLYPHS["S"])
+        ox, oy = 9, 7
+        for gy, row in enumerate(glyph):
+            for gx, ch in enumerate(row):
+                if ch == "1":
+                    for sy in range(2):
+                        for sx in range(2):
+                            px, py = ox + gx * 2 + sx, oy + gy * 2 + sy
+                            if 0 <= px < size and 0 <= py < size:
+                                idx = (py * size + px) * 4
+                                buf[idx] = fb
+                                buf[idx + 1] = fg
+                                buf[idx + 2] = fr
+                                buf[idx + 3] = 255
+
+        ctypes.memmove(bits_ptr.value, (ctypes.c_ubyte * len(buf)).from_buffer(buf), len(buf))
+        mask_buf = (ctypes.c_ubyte * (size * 4))()
+        hbm_mask = gdi32.CreateBitmap(size, size, 1, 1, ctypes.byref(mask_buf))
+
+        ii = ICONINFO(True, 0, 0, hbm_mask, hbm_color)
+        hicon = user32.CreateIconIndirect(ctypes.byref(ii))
+        gdi32.DeleteObject(hbm_color)
+        if hbm_mask:
+            gdi32.DeleteObject(hbm_mask)
+        return hicon or None
+    except Exception:
+        return None
+
+
+class _WindowsTrayController:
+    """Pure Win32 Notification Area (System Tray) icon and console log window controller."""
+
+    def __init__(self, app_name: str, tooltip: str, bg_rgb: Tuple[int, int, int], letter: str, on_open_dashboard: Any, on_exit: Any) -> None:
+        self.app_name = app_name
+        self.console_title = f"{app_name} — Log Console"
+        self.tooltip = str(tooltip)[:127]
+        self.bg_rgb = bg_rgb
+        self.letter = letter
+        self.on_open_dashboard = on_open_dashboard
+        self.on_exit = on_exit
+        self._hwnd = None
+        self._hicon = None
+        self._nid = None
+        self._tray_added = False
+        self._console_hwnd = None
+        self._console_hidden = False
+        self._wndproc_ref = None
+        self._thread: Optional[threading.Thread] = None
+        self._stopped = threading.Event()
+
+    def _resolve_console_hwnd(self) -> Any:
+        if os.name != "nt":
+            return None
+        try:
+            wintypes = ctypes.wintypes
+            kernel32 = ctypes.windll.kernel32
+            user32 = ctypes.windll.user32
+            kernel32.GetConsoleWindow.restype = wintypes.HWND
+            user32.IsWindowVisible.argtypes = [wintypes.HWND]
+            user32.IsWindowVisible.restype = wintypes.BOOL
+            user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+            user32.GetClassNameW.restype = ctypes.c_int
+
+            chwnd = kernel32.GetConsoleWindow()
+            if chwnd and user32.IsWindowVisible(chwnd):
+                return chwnd
+
+            found: List[Any] = []
+            needle = self.console_title.lower()
+            WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+            def _cb(hwnd, _lp):
+                if user32.IsWindowVisible(hwnd):
+                    cls_buf = ctypes.create_unicode_buffer(128)
+                    user32.GetClassNameW(hwnd, cls_buf, 128)
+                    if cls_buf.value in ("ConsoleWindowClass", "CASCADIA_HOSTING_WINDOW_CLASS"):
+                        tlen = user32.GetWindowTextLengthW(hwnd)
+                        if tlen > 0:
+                            tbuf = ctypes.create_unicode_buffer(tlen + 1)
+                            user32.GetWindowTextW(hwnd, tbuf, tlen + 1)
+                            if needle in tbuf.value.lower():
+                                found.append(hwnd)
+                                return False
+                return True
+
+            user32.EnumWindows(WNDENUMPROC(_cb), 0)
+            if found:
+                return found[0]
+            return chwnd or None
+        except Exception:
+            return None
+
+    def hide_console(self) -> None:
+        if not self._tray_added:
+            return
+        chwnd = self._console_hwnd or self._resolve_console_hwnd()
+        if chwnd:
+            self._console_hwnd = chwnd
+            try:
+                user32 = ctypes.windll.user32
+                user32.ShowWindow(chwnd, 6)  # SW_MINIMIZE
+                time.sleep(0.06)
+                user32.ShowWindow(chwnd, 0)  # SW_HIDE
+                self._console_hidden = True
+            except Exception:
+                pass
+
+    def show_console(self) -> None:
+        chwnd = self._console_hwnd or self._resolve_console_hwnd()
+        if chwnd:
+            self._console_hwnd = chwnd
+            try:
+                user32 = ctypes.windll.user32
+                user32.ShowWindow(chwnd, 9)  # SW_RESTORE
+                user32.SetForegroundWindow(chwnd)
+                self._console_hidden = False
+            except Exception:
+                pass
+
+    def start(self) -> None:
+        if os.name != "nt" or "--no-tray" in sys.argv:
+            return
+        try:
+            ctypes.windll.kernel32.SetConsoleTitleW(self.console_title)
+        except Exception:
+            pass
+        self._console_hwnd = self._resolve_console_hwnd()
+        self._thread = threading.Thread(target=self._run_loop, name="sc_tray_loop", daemon=True)
+        self._thread.start()
+        atexit.register(self.stop)
+
+    def stop(self) -> None:
+        if self._stopped.is_set():
+            return
+        self._stopped.set()
+        if os.name != "nt":
+            return
+        try:
+            if self._tray_added and self._nid is not None:
+                ctypes.windll.shell32.Shell_NotifyIconW(2, ctypes.byref(self._nid))
+                self._tray_added = False
+            if self._hwnd:
+                ctypes.windll.user32.PostMessageW(self._hwnd, 0x0010, 0, 0)
+        except Exception:
+            pass
+
+    def _run_loop(self) -> None:
+        try:
+            wintypes = ctypes.wintypes
+            user32 = ctypes.windll.user32
+            shell32 = ctypes.windll.shell32
+            kernel32 = ctypes.windll.kernel32
+
+            WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+
+            class WNDCLASSEXW(ctypes.Structure):
+                _fields_ = [
+                    ("cbSize", wintypes.UINT),
+                    ("style", wintypes.UINT),
+                    ("lpfnWndProc", WNDPROC),
+                    ("cbClsExtra", ctypes.c_int),
+                    ("cbWndExtra", ctypes.c_int),
+                    ("hInstance", wintypes.HINSTANCE),
+                    ("hIcon", wintypes.HICON),
+                    ("hCursor", wintypes.HANDLE),
+                    ("hbrBackground", wintypes.HBRUSH),
+                    ("lpszMenuName", wintypes.LPCWSTR),
+                    ("lpszClassName", wintypes.LPCWSTR),
+                    ("hIconSm", wintypes.HICON),
+                ]
+
+            class GUID(ctypes.Structure):
+                _fields_ = [
+                    ("Data1", wintypes.DWORD),
+                    ("Data2", wintypes.WORD),
+                    ("Data3", wintypes.WORD),
+                    ("Data4", ctypes.c_ubyte * 8),
+                ]
+
+            class NOTIFYICONDATAW(ctypes.Structure):
+                _fields_ = [
+                    ("cbSize", wintypes.DWORD),
+                    ("hWnd", wintypes.HWND),
+                    ("uID", wintypes.UINT),
+                    ("uFlags", wintypes.UINT),
+                    ("uCallbackMessage", wintypes.UINT),
+                    ("hIcon", wintypes.HICON),
+                    ("szTip", wintypes.WCHAR * 128),
+                    ("dwState", wintypes.DWORD),
+                    ("dwStateMask", wintypes.DWORD),
+                    ("szInfo", wintypes.WCHAR * 256),
+                    ("uTimeoutOrVersion", wintypes.UINT),
+                    ("szInfoTitle", wintypes.WCHAR * 64),
+                    ("dwInfoFlags", wintypes.DWORD),
+                    ("guidItem", GUID),
+                    ("hBalloonIcon", wintypes.HICON),
+                ]
+
+            user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+            user32.DefWindowProcW.restype = ctypes.c_ssize_t
+            user32.RegisterClassExW.argtypes = [ctypes.POINTER(WNDCLASSEXW)]
+            user32.RegisterClassExW.restype = wintypes.ATOM
+            user32.CreateWindowExW.argtypes = [
+                wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+                ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, ctypes.c_void_p,
+            ]
+            user32.CreateWindowExW.restype = wintypes.HWND
+            user32.SetTimer.argtypes = [wintypes.HWND, ctypes.c_size_t, wintypes.UINT, ctypes.c_void_p]
+            user32.SetTimer.restype = ctypes.c_size_t
+            user32.KillTimer.argtypes = [wintypes.HWND, ctypes.c_size_t]
+            user32.KillTimer.restype = wintypes.BOOL
+            user32.CreatePopupMenu.restype = wintypes.HMENU
+            user32.AppendMenuW.argtypes = [wintypes.HMENU, wintypes.UINT, ctypes.c_size_t, wintypes.LPCWSTR]
+            user32.AppendMenuW.restype = wintypes.BOOL
+            user32.SetMenuDefaultItem.argtypes = [wintypes.HMENU, wintypes.UINT, wintypes.UINT]
+            user32.SetMenuDefaultItem.restype = wintypes.BOOL
+            user32.TrackPopupMenu.argtypes = [
+                wintypes.HMENU, wintypes.UINT, ctypes.c_int, ctypes.c_int,
+                ctypes.c_int, wintypes.HWND, ctypes.c_void_p,
+            ]
+            user32.TrackPopupMenu.restype = wintypes.BOOL
+            user32.DestroyMenu.argtypes = [wintypes.HMENU]
+            user32.DestroyMenu.restype = wintypes.BOOL
+            user32.DestroyWindow.argtypes = [wintypes.HWND]
+            user32.DestroyWindow.restype = wintypes.BOOL
+            user32.DestroyIcon.argtypes = [wintypes.HICON]
+            user32.DestroyIcon.restype = wintypes.BOOL
+            user32.LoadIconW.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR]
+            user32.LoadIconW.restype = wintypes.HICON
+            user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+            user32.GetCursorPos.restype = wintypes.BOOL
+            user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+            user32.SetForegroundWindow.restype = wintypes.BOOL
+            user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+            user32.ShowWindow.restype = wintypes.BOOL
+            user32.IsIconic.argtypes = [wintypes.HWND]
+            user32.IsIconic.restype = wintypes.BOOL
+            user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+            user32.PostMessageW.restype = wintypes.BOOL
+            user32.PostQuitMessage.argtypes = [ctypes.c_int]
+            kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+            kernel32.GetModuleHandleW.restype = wintypes.HINSTANCE
+            shell32.Shell_NotifyIconW.argtypes = [wintypes.DWORD, ctypes.POINTER(NOTIFYICONDATAW)]
+            shell32.Shell_NotifyIconW.restype = wintypes.BOOL
+
+            WM_TRAY = 0x8000 + 20
+            WM_TIMER = 0x0113
+            WM_CLOSE = 0x0010
+            WM_DESTROY = 0x0002
+            WM_LBUTTONUP = 0x0202
+            WM_LBUTTONDBLCLK = 0x0203
+            WM_RBUTTONUP = 0x0205
+            ID_OPEN = 1001
+            ID_TOGGLE = 1002
+            ID_EXIT = 1003
+
+            def _show_menu(hwnd):
+                menu = user32.CreatePopupMenu()
+                if not menu:
+                    return
+                try:
+                    user32.AppendMenuW(menu, 0x0000, ID_OPEN, "Open Dashboard")
+                    user32.SetMenuDefaultItem(menu, ID_OPEN, 0)
+                    toggle_lbl = "Show Log Window" if self._console_hidden else "Hide Log Window"
+                    user32.AppendMenuW(menu, 0x0000, ID_TOGGLE, toggle_lbl)
+                    user32.AppendMenuW(menu, 0x0800, 0, None)
+                    user32.AppendMenuW(menu, 0x0000, ID_EXIT, f"Exit {self.app_name}")
+                    pt = wintypes.POINT()
+                    user32.GetCursorPos(ctypes.byref(pt))
+                    user32.SetForegroundWindow(hwnd)
+                    cmd = user32.TrackPopupMenu(menu, 0x0100 | 0x0080 | 0x0002, pt.x, pt.y, 0, hwnd, None)
+                    user32.PostMessageW(hwnd, 0, 0, 0)
+                    if cmd == ID_OPEN:
+                        threading.Thread(target=self.on_open_dashboard, daemon=True).start()
+                    elif cmd == ID_TOGGLE:
+                        if self._console_hidden:
+                            self.show_console()
+                        else:
+                            self.hide_console()
+                    elif cmd == ID_EXIT:
+                        self.stop()
+                        threading.Thread(target=self.on_exit, daemon=True).start()
+                finally:
+                    user32.DestroyMenu(menu)
+
+            def _wndproc(hwnd, msg, wparam, lparam):
+                if msg == WM_TRAY:
+                    ev = int(lparam) & 0xFFFF
+                    if ev == WM_LBUTTONDBLCLK:
+                        threading.Thread(target=self.on_open_dashboard, daemon=True).start()
+                    elif ev in (WM_RBUTTONUP, WM_LBUTTONUP):
+                        _show_menu(hwnd)
+                    return 0
+                if msg == WM_TIMER:
+                    if not self._console_hidden and self._console_hwnd:
+                        try:
+                            if user32.IsIconic(self._console_hwnd):
+                                user32.ShowWindow(self._console_hwnd, 0)
+                                self._console_hidden = True
+                        except Exception:
+                            pass
+                    return 0
+                if msg == WM_CLOSE:
+                    user32.DestroyWindow(hwnd)
+                    return 0
+                if msg == WM_DESTROY:
+                    user32.KillTimer(hwnd, 1)
+                    if self._tray_added and self._nid is not None:
+                        shell32.Shell_NotifyIconW(2, ctypes.byref(self._nid))
+                        self._tray_added = False
+                    user32.PostQuitMessage(0)
+                    return 0
+                return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+            self._wndproc_ref = WNDPROC(_wndproc)
+            hinst = kernel32.GetModuleHandleW(None)
+            cls_name = f"ArrCompanionTray_{os.getpid()}_{int(time.time() * 1000)}"
+            wc = WNDCLASSEXW()
+            wc.cbSize = ctypes.sizeof(WNDCLASSEXW)
+            wc.lpfnWndProc = self._wndproc_ref
+            wc.hInstance = hinst
+            wc.lpszClassName = cls_name
+            if not user32.RegisterClassExW(ctypes.byref(wc)):
+                return
+
+            hwnd = user32.CreateWindowExW(0, cls_name, self.app_name, 0, 0, 0, 0, 0, None, None, hinst, None)
+            if not hwnd:
+                return
+            self._hwnd = hwnd
+
+            hicon = _create_brand_hicon(self.bg_rgb, (0x18, 0x18, 0x18), self.letter)
+            custom_icon = bool(hicon)
+            if not hicon:
+                hicon = user32.LoadIconW(None, ctypes.cast(32512, wintypes.LPCWSTR))
+            self._hicon = hicon
+
+            nid = NOTIFYICONDATAW()
+            nid.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
+            nid.hWnd = hwnd
+            nid.uID = 1
+            nid.uFlags = 0x01 | 0x02 | 0x04
+            nid.uCallbackMessage = WM_TRAY
+            nid.hIcon = hicon
+            nid.szTip = self.tooltip
+            self._nid = nid
+
+            if shell32.Shell_NotifyIconW(0, ctypes.byref(nid)):
+                self._tray_added = True
+                self.hide_console()
+                user32.SetTimer(hwnd, 1, 350, None)
+                msg = wintypes.MSG()
+                while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                    user32.TranslateMessage(ctypes.byref(msg))
+                    user32.DispatchMessageW(ctypes.byref(msg))
+            if custom_icon and hicon:
+                user32.DestroyIcon(hicon)
+        except Exception as exc:
+            LOGGER.warning("Notification area tray unavailable (%s); keeping console window visible.", exc)
 
 
 def start_server(host: str = BIND_HOST, port: int = BIND_PORT, open_browser: bool = True) -> None:
@@ -5574,13 +8244,17 @@ def start_server(host: str = BIND_HOST, port: int = BIND_PORT, open_browser: boo
         startup_cfg = load_config(include_secrets=False)
         if startup_cfg.get("job_hung_auto_purge", True):
             purge_hung_jobs(recover_orphaned_on_startup=True)
+        if int(startup_cfg.get("quarantine_retention_days") or 0) > 0:
+            purge_expired_quarantine_items(int(startup_cfg.get("quarantine_retention_days") or 0))
     except Exception as exc:
         LOGGER.warning("Startup hung-job cleanup skipped: %s", exc)
 
     # Background daemon threads
     threading.Thread(target=_retry_worker_loop, name="sc_retry_worker", daemon=True).start()
     threading.Thread(target=_defrag_scheduler_loop, name="sc_defrag_sched", daemon=True).start()
+    threading.Thread(target=_post_move_contig_worker, name="sc_post_move_contig", daemon=True).start()
     threading.Thread(target=_auto_sync_sonarr_on_startup, name="sc_startup_sync", daemon=True).start()
+    threading.Thread(target=_auto_scan_scheduler_loop, name="sc_auto_scan", daemon=True).start()
 
     try:
         _HTTP_SERVER = ThreadingHTTPServer((host, port), SonarrCompanionHandler)
@@ -5590,6 +8264,15 @@ def start_server(host: str = BIND_HOST, port: int = BIND_PORT, open_browser: boo
 
     url = f"http://{host}:{port}"
     LOGGER.info("%s %s listening on %s", APP_NAME, APP_VERSION, url)
+    tray_controller = _WindowsTrayController(
+        app_name=APP_NAME,
+        tooltip=f"{APP_NAME} {APP_VERSION} ({host}:{port})",
+        bg_rgb=(0x35, 0xC5, 0xF4),
+        letter="S",
+        on_open_dashboard=lambda: _open_dashboard_tab(url),
+        on_exit=_trigger_server_shutdown,
+    )
+    tray_controller.start()
     if open_browser and os.environ.get("SC_NO_BROWSER") != "1":
         threading.Thread(
             target=_open_or_reuse_dashboard_tab,
@@ -5603,6 +8286,7 @@ def start_server(host: str = BIND_HOST, port: int = BIND_PORT, open_browser: boo
         LOGGER.info("Shutdown requested via KeyboardInterrupt.")
     finally:
         LOGGER.info("Shutting down %s...", APP_NAME)
+        tray_controller.stop()
         _SHUTDOWN_EVENT.set()
         _HTTP_SERVER.server_close()
         _JOB_EXECUTOR.shutdown(wait=False)
