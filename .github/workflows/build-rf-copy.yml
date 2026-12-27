@@ -1,5 +1,5 @@
 # Author: Jaco Smit & Google Gemini
-# Date: 2026-12-14
+# Date: 2026-12-27
 #
 # Builds the native 64-bit Windows rf_copy.exe sidecar (inspired by gelenmedya/rustyfiles, MIT)
 # on GitHub-hosted windows-latest runners for bundling into Radarr Companion & Sonarr Companion.
@@ -48,8 +48,19 @@ jobs:
           (New-Object System.Random).NextBytes($bytes)
           [System.IO.File]::WriteAllBytes($src, $bytes)
           & $exe --src $src --dst $dst --verify
-          if ($LASTEXITCODE -ne 0) { throw "rf_copy smoke test failed with exit code $LASTEXITCODE" }
-          if ((Get-Item $dst).Length -ne 4MB) { throw "Size mismatch after rf_copy smoke test" }
+          if ($LASTEXITCODE -ne 0) { throw "rf_copy buffered smoke test failed with exit code $LASTEXITCODE" }
+          if ((Get-Item $dst).Length -ne 4MB) { throw "Size mismatch after rf_copy buffered smoke test" }
+
+          # Also test >= 16 MiB unaligned-tail file to exercise Direct I/O + FileAllocationInfo + tail copy
+          $srcBig = Join-Path $tmp "src_big.bin"
+          $dstBig = Join-Path $tmp "dst_big.bin"
+          $bigLen = (18 * 1024 * 1024) + 777
+          [byte[]]$bigBytes = New-Object byte[] $bigLen
+          (New-Object System.Random).NextBytes($bigBytes)
+          [System.IO.File]::WriteAllBytes($srcBig, $bigBytes)
+          & $exe --src $srcBig --dst $dstBig --verify
+          if ($LASTEXITCODE -ne 0) { throw "rf_copy Direct I/O smoke test failed with exit code $LASTEXITCODE" }
+          if ((Get-Item $dstBig).Length -ne $bigLen) { throw "Size mismatch after rf_copy Direct I/O smoke test" }
           Remove-Item -Recurse -Force $tmp
 
       - name: Upload rf_copy.exe artifact
