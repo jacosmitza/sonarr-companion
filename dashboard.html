@@ -730,7 +730,7 @@
         <span class="brand-logo" aria-hidden="true">S</span>
         <div>
           <span class="brand-text">Sonarr</span>
-          <span class="brand-sub">Companion <span id="versionBadge">v1.2.0</span></span>
+          <span class="brand-sub">Companion <span id="versionBadge">v1.2.1</span></span>
         </div>
       </div>
 
@@ -1416,7 +1416,7 @@
       Confirm below to make a single read-only check against GitHub Releases (no personal data is sent).
     </p>
     <div id="updateCheckModalResult" class="naming-box">
-      Current Version: <strong id="updateCheckModalVersion">v1.2.0</strong> &mdash; Ready to check.
+      Current Version: <strong id="updateCheckModalVersion">v1.2.1</strong> &mdash; Ready to check.
     </div>
     <div class="modal-footer-bar">
       <button type="button" class="btn-secondary" data-close-dialog="dlgUpdateCheck">Cancel</button>
@@ -2621,7 +2621,7 @@
       });
 
       $("btnOpenUpdateCheck").addEventListener("click", () => {
-        $("updateCheckModalResult").innerHTML = `Current Version: <strong id="updateCheckModalVersion">${esc($("versionBadge").textContent || "v1.2.0")}</strong> &mdash; Ready to check.`;
+        $("updateCheckModalResult").innerHTML = `Current Version: <strong id="updateCheckModalVersion">${esc($("versionBadge").textContent || "v1.2.1")}</strong> &mdash; Ready to check.`;
         $("dlgUpdateCheck").showModal();
       });
 
@@ -3312,7 +3312,7 @@
         } catch (e) { toast(e.message, "err"); }
       });
       $("btnCheckUpdate").addEventListener("click", () => {
-        $("updateCheckModalResult").innerHTML = `Current Version: <strong id="updateCheckModalVersion">${esc($("versionBadge").textContent || "v1.2.0")}</strong> &mdash; Ready to check.`;
+        $("updateCheckModalResult").innerHTML = `Current Version: <strong id="updateCheckModalVersion">${esc($("versionBadge").textContent || "v1.2.1")}</strong> &mdash; Ready to check.`;
         $("dlgUpdateCheck").showModal();
       });
 

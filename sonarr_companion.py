@@ -51,7 +51,7 @@ except Exception:
     HAS_SEND2TRASH = False
 
 APP_NAME = "Sonarr Companion"
-APP_VERSION = "v1.2.0"
+APP_VERSION = "v1.2.1"
 BIND_HOST = "127.0.0.1"
 BIND_PORT = 8086
 SERVER_INSTANCE_ID = f"{os.getpid()}-{int(time.time() * 1000)}"
@@ -1966,7 +1966,7 @@ def format_sonarr_episode_name(
         base = f"{title} - {int(ep_info['absolute']):03d}"
     else:
         # Unparsed fallback: never append internal 'F:...' key or double-append quality tags
-        base = re.sub(r"\s*-\s*F[a-z0-9 ]+", "", str(title)).strip() or "Episode"
+        base = strip_mangled_fallback_suffix(str(title)).strip() or "Episode"
 
     if episode_title:
         base += f" - {episode_title}"
@@ -2040,7 +2040,11 @@ RE_CODEC = re.compile(r"\b(av1|hevc|x265|h[\.\s]?265|x264|h[\.\s]?264|avc|vc-?1|
 RE_AUDIO = re.compile(r"\b(atmos|truehd|dts-?hd[\s._\-]?ma|dts-?x|dts|ddp|dd\+|eac3|e-ac-3|ac3|aac|flac|opus|7\.1|5\.1|2\.0)\b", re.IGNORECASE)
 RE_SOURCE = re.compile(r"\b(remux|blu-?ray|bdrip|web-?dl|webrip|hdtv|dvdrip|pdtv|sdtv)\b", re.IGNORECASE)
 RE_GROUP = re.compile(r"-([A-Za-z0-9]{2,20})(?:\[[^\]]+\])?$")
-RE_MANGLED_STEM = re.compile(r"(?:\s+-\s+F[a-z0-9][a-z0-9 ]{5,}|(\[[^\]]+\])\s*\1)", re.IGNORECASE)
+RE_MANGLED_F_CANDIDATE = re.compile(r"\s+-\s+F([a-z0-9][a-z0-9 ]{8,})")
+RE_MANGLED_DUP_BRACKET = re.compile(r"(\[[^\]]+\])\s*\1", re.IGNORECASE)
+RE_MANGLED_F_TOKENS = re.compile(
+    r"\b(?:s\d{1,2}\s*e\d{1,3}|2160p|1080p|720p|480p|web dl|webrip|bluray|hdtv|x264|x265|hevc|h 264|h 265)\b"
+)
 RE_FOLDER_SEASON_TAIL = re.compile(
     r"(?:[\s._\-]+(?:complete[\s._\-]+)?(?:season[\s._\-]*\d{1,2}|s\d{1,2}(?:[\s._\-]*e\d{1,3})?)(?:\b|[\s._\-\(\[]).*)$",
     re.IGNORECASE,
@@ -2057,6 +2061,48 @@ def normalise_title(t: str) -> str:
     return t
 
 
+def _is_mangled_f_match(stem: str, match: re.Match) -> bool:
+    """Distinguishes legacy '- F<lowercase-slug>' fallback bloat from normal episode titles starting with 'F'."""
+    slug = str(match.group(1) or "").strip()
+    if not slug:
+        return False
+    # If the character immediately following the match is uppercase, it's a normal Title-Case episode title (e.g. ' - For The People')
+    end_idx = match.end()
+    if end_idx < len(stem) and stem[end_idx].isupper():
+        return False
+    before_norm = normalise_title(stem[: match.start()])
+    prefix_len = min(len(before_norm), 6)
+    if prefix_len >= 4 and slug.startswith(before_norm[:prefix_len]):
+        return True
+    if RE_MANGLED_F_TOKENS.search(slug):
+        return True
+    return False
+
+
+def is_mangled_fallback_stem(stem: str) -> bool:
+    s = str(stem or "")
+    if RE_MANGLED_DUP_BRACKET.search(s):
+        return True
+    for m in RE_MANGLED_F_CANDIDATE.finditer(s):
+        if _is_mangled_f_match(s, m):
+            return True
+    return False
+
+
+def strip_mangled_fallback_suffix(stem: str) -> str:
+    s = str(stem or "")
+    for _ in range(4):
+        removed = False
+        for m in RE_MANGLED_F_CANDIDATE.finditer(s):
+            if _is_mangled_f_match(s, m):
+                s = (s[: m.start()] + s[m.end() :]).strip()
+                removed = True
+                break
+        if not removed:
+            break
+    return s
+
+
 def clean_series_folder_title(folder_name: str) -> Tuple[str, Optional[int]]:
     """
     Extracts a clean series title and optional debut year from a folder name.
@@ -2067,7 +2113,7 @@ def clean_series_folder_title(folder_name: str) -> Tuple[str, Optional[int]]:
     raw = str(folder_name or "").strip()
     if not raw:
         return "", None
-    raw = re.sub(r"\s+-\s+F[a-z0-9][a-z0-9 ]{5,}", "", raw, flags=re.IGNORECASE).strip()
+    raw = strip_mangled_fallback_suffix(raw).strip()
     # Strip season tail first (so a year after S03 like 'SUPERGIRL - S03 (2017)' is discarded)
     season_stripped = RE_FOLDER_SEASON_TAIL.sub("", raw).strip(" .-_")
     # Strip release/quality tail
@@ -2087,7 +2133,7 @@ def clean_series_folder_title(folder_name: str) -> Tuple[str, Optional[int]]:
 
 def parse_episode_metadata(file_path: str) -> Dict[str, Any]:
     p = pathlib.Path(file_path)
-    stem = re.sub(r"\s+-\s+F[a-z0-9][a-z0-9 ]{5,}", "", p.stem, flags=re.IGNORECASE).strip() or p.stem
+    stem = strip_mangled_fallback_suffix(p.stem).strip() or p.stem
     parent = p.parent.name
     grandparent = p.parent.parent.name if p.parent.parent else ""
 
@@ -2992,9 +3038,12 @@ def _copy_file_win32_fast(
         return bool(ok), int(win_err)
 
     if use_unbuffered:
-        ok, _err = _run_once(COPY_FILE_NO_BUFFERING)
-        if ok:
-            return
+        try:
+            ok, _err = _run_once(COPY_FILE_NO_BUFFERING)
+            if ok:
+                return
+        except TimeoutError as exc:
+            LOGGER.warning("Win32 unbuffered copy stalled, retrying buffered mode for %s: %s", os.path.basename(src_path), exc)
         try:
             if os.path.exists(dst_path):
                 os.remove(dst_path)
@@ -3090,13 +3139,18 @@ def copy_file_with_progress(
                     _copy_file_rf_sidecar(
                         rf_exe, src, dst, src_size,
                         progress_cb=progress_cb, cancel_check=cancel_check,
-                        speed_limit_mbs=speed_limit, verify=verify_files, stall_timeout=60.0,
+                        speed_limit_mbs=speed_limit, verify=verify_files, stall_timeout=180.0,
                     )
                     used_rf_sidecar = True
-                except (JobCancelledError, TimeoutError):
+                except JobCancelledError:
                     raise
                 except Exception as exc:
                     LOGGER.warning("Rust rf_copy.exe fallback to Fast Win32 for %s: %s", os.path.basename(src), exc)
+                    try:
+                        if os.path.exists(dst):
+                            os.remove(dst)
+                    except OSError:
+                        pass
 
         if not used_rf_sidecar:
             if os.name == "nt" and engine in {"rf_copy", "fast_win32"}:
@@ -3104,12 +3158,17 @@ def copy_file_with_progress(
                     _copy_file_win32_fast(
                         src, dst, src_size,
                         progress_cb=progress_cb, cancel_check=cancel_check,
-                        speed_limit_mbs=speed_limit, stall_timeout=60.0,
+                        speed_limit_mbs=speed_limit, stall_timeout=180.0,
                     )
-                except (JobCancelledError, TimeoutError):
+                except JobCancelledError:
                     raise
                 except Exception as exc:
                     LOGGER.warning("Fast Win32 copy fallback to Python chunked copy for %s: %s", os.path.basename(src), exc)
+                    try:
+                        if os.path.exists(dst):
+                            os.remove(dst)
+                    except OSError:
+                        pass
                     _copy_file_python_chunked(
                         src, dst, src_size,
                         progress_cb=progress_cb, cancel_check=cancel_check,
@@ -4651,7 +4710,7 @@ def run_full_scan(job_id: Optional[str] = None) -> Dict[str, Any]:
                     continue
                 vfn = os.path.basename(vfp)
                 vstem = pathlib.Path(vfp).stem
-                is_mangled = bool(RE_MANGLED_STEM.search(vstem))
+                is_mangled = is_mangled_fallback_stem(vstem)
                 ep_meta = parse_episode_metadata(vfp)
                 exp_season_num = ep_meta.get("season")
                 cur_parent = norm_path(os.path.dirname(vfp))
@@ -6152,9 +6211,14 @@ class SonarrCompanionHandler(http.server.BaseHTTPRequestHandler):
                 return
 
             self._send_json({"error": f"Unknown endpoint: {path}"}, status=404)
+        except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
+            return
         except Exception as exc:
             LOGGER.error("GET %s error: %s", path, exc)
-            self._send_json({"error": str(exc)}, status=500)
+            try:
+                self._send_json({"error": str(exc)}, status=500)
+            except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError, OSError):
+                pass
 
     def do_POST(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
@@ -6884,9 +6948,14 @@ class SonarrCompanionHandler(http.server.BaseHTTPRequestHandler):
                 return
 
             self._send_json({"error": f"Unknown endpoint: {path}"}, status=404)
+        except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
+            return
         except Exception as exc:
             LOGGER.error("POST %s error: %s", path, exc)
-            self._send_json({"error": str(exc)}, status=400)
+            try:
+                self._send_json({"error": str(exc)}, status=400)
+            except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError, OSError):
+                pass
 
 
 # ---------------------------------------------------------------------------
