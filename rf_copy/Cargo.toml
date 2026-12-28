@@ -1,6 +1,6 @@
 [package]
 name = "rf_copy"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 description = "High-throughput double-buffered Windows file copy sidecar for Radarr/Sonarr Companion, inspired by gelenmedya/rustyfiles (MIT)"
 license = "MIT"
