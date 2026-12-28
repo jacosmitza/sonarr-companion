@@ -51,7 +51,7 @@ except Exception:
     HAS_SEND2TRASH = False
 
 APP_NAME = "Sonarr Companion"
-APP_VERSION = "v1.2.1"
+APP_VERSION = "v1.2.2"
 BIND_HOST = "127.0.0.1"
 BIND_PORT = 8086
 SERVER_INSTANCE_ID = f"{os.getpid()}-{int(time.time() * 1000)}"
@@ -201,6 +201,7 @@ _SCAN_RESULTS: Dict[str, Any] = {
     "empty_folders": [],
     "stale_season_folders": [],
     "malformed_episodes": [],
+    "ignored_intake": [],
     "missing_roots": [],
     "stats": {
         "video_files_scanned": 0,
@@ -210,6 +211,7 @@ _SCAN_RESULTS: Dict[str, Any] = {
         "empty_folders": 0,
         "stale_season_folders": 0,
         "malformed_episodes": 0,
+        "ignored_intake_count": 0,
         "intake_purged": 0,
     },
 }
@@ -573,11 +575,165 @@ def init_db() -> None:
                     payload_json TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS intake_ignores (
+                    id TEXT PRIMARY KEY,
+                    scope TEXT NOT NULL,
+                    series_norm TEXT NOT NULL,
+                    season_num INTEGER,
+                    episode_key TEXT NOT NULL DEFAULT '',
+                    display_label TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
                 """
             )
             conn.commit()
         finally:
             conn.close()
+
+
+def list_intake_ignores() -> List[Dict[str, Any]]:
+    with DB_LOCK:
+        conn = _get_conn()
+        try:
+            rows = conn.execute(
+                "SELECT id, scope, series_norm, season_num, episode_key, display_label, created_at "
+                "FROM intake_ignores ORDER BY created_at DESC"
+            ).fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            conn.close()
+
+
+def add_intake_ignore(
+    scope: str,
+    series_title: str,
+    season_num: Optional[int] = None,
+    episode_key: str = "",
+    display_label: str = "",
+) -> Dict[str, Any]:
+    sc_val = str(scope or "").strip().lower()
+    if sc_val not in {"series", "season", "episode"}:
+        raise ValueError("Ignore scope must be 'series', 'season', or 'episode'.")
+    clean_t, _ = clean_series_folder_title(series_title)
+    s_norm = normalise_title(clean_t or series_title)
+    if not s_norm:
+        raise ValueError("Series title is required to create an intake ignore rule.")
+    s_num: Optional[int] = int(season_num) if (sc_val == "season" and season_num is not None) else None
+    ep_k = str(episode_key or "").strip().upper() if sc_val == "episode" else ""
+    if sc_val == "season" and s_num is None:
+        raise ValueError("Season number is required for a season ignore rule.")
+    if sc_val == "episode" and not ep_k:
+        raise ValueError("Episode key (e.g. S01E03) is required for an episode ignore rule.")
+
+    rule_sig = f"{sc_val}|{s_norm}|{'' if s_num is None else s_num}|{ep_k}"
+    rid = uuid.uuid5(uuid.NAMESPACE_DNS, "intake_ignore:" + rule_sig).hex[:12]
+    if not display_label:
+        base_name = clean_t or series_title
+        if sc_val == "series":
+            display_label = f"{base_name} (All Seasons)"
+        elif sc_val == "season":
+            display_label = f"{base_name} — {format_season_folder(s_num)}"
+        else:
+            display_label = f"{base_name} — {ep_k}"
+    created_at = utc_now_iso()
+    with DB_LOCK:
+        conn = _get_conn()
+        try:
+            conn.execute(
+                "INSERT OR REPLACE INTO intake_ignores(id, scope, series_norm, season_num, episode_key, display_label, created_at) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?)",
+                (rid, sc_val, s_norm, s_num, ep_k, display_label, created_at),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    return {
+        "id": rid,
+        "scope": sc_val,
+        "series_norm": s_norm,
+        "season_num": s_num,
+        "episode_key": ep_k,
+        "display_label": display_label,
+        "created_at": created_at,
+    }
+
+
+def remove_intake_ignore(ignore_id: str) -> Dict[str, Any]:
+    rid = str(ignore_id or "").strip()
+    if not rid:
+        raise ValueError("Ignore rule ID is required.")
+    with DB_LOCK:
+        conn = _get_conn()
+        try:
+            cur = conn.execute("DELETE FROM intake_ignores WHERE id=?", (rid,))
+            conn.commit()
+            removed = cur.rowcount
+        finally:
+            conn.close()
+    return {"removed": removed, "id": rid}
+
+
+def clear_intake_ignores() -> Dict[str, Any]:
+    with DB_LOCK:
+        conn = _get_conn()
+        try:
+            cur = conn.execute("DELETE FROM intake_ignores")
+            conn.commit()
+            removed = cur.rowcount
+        finally:
+            conn.close()
+    return {"removed": removed}
+
+
+def _is_intake_item_ignored(ep_meta: Dict[str, Any], series_title: str, ignores: List[Dict[str, Any]]) -> bool:
+    if not ignores:
+        return False
+    clean_t, _ = clean_series_folder_title(series_title)
+    s_norms = {normalise_title(series_title), normalise_title(clean_t)} - {""}
+    ep_season = ep_meta.get("season")
+    ep_key = str(ep_meta.get("key") or "").strip().upper()
+    for rule in ignores:
+        if rule.get("series_norm") not in s_norms:
+            continue
+        sc_val = rule.get("scope")
+        if sc_val == "series":
+            return True
+        if sc_val == "season" and ep_season is not None and rule.get("season_num") is not None:
+            if int(ep_season) == int(rule["season_num"]):
+                return True
+        if sc_val == "episode" and ep_key and ep_key == str(rule.get("episode_key") or "").strip().upper():
+            return True
+    return False
+
+
+def _filter_cached_stranded_against_ignores(ignores: List[Dict[str, Any]]) -> None:
+    """Immediately prunes ignored files/entries from cached _SCAN_RESULTS['stranded'] after adding an ignore rule."""
+    with SCAN_STATE_LOCK:
+        updated: List[Dict[str, Any]] = []
+        for s in (_SCAN_RESULTS.get("stranded") or []):
+            s_title = s.get("clean_title") or s.get("title") or ""
+            kept_files = [
+                f for f in (s.get("files") or [])
+                if not _is_intake_item_ignored(f.get("ep_meta") or {}, s_title, ignores)
+            ]
+            if not kept_files:
+                continue
+            s_copy = dict(s)
+            s_copy["files"] = kept_files
+            s_copy["kind"] = "season_pack" if len(kept_files) > 1 else "episode"
+            s_copy["episode_summary"] = (
+                f"{len(kept_files)} episodes"
+                if len(kept_files) > 1
+                else str((kept_files[0].get("ep_meta") or {}).get("key") or "")
+            )
+            s_copy["total_bytes"] = sum(int(f.get("size_bytes") or 0) for f in kept_files)
+            s_copy["any_seeding"] = any(f.get("seeding") for f in kept_files)
+            s_copy["any_locked"] = any(f.get("locked") for f in kept_files)
+            updated.append(s_copy)
+        _SCAN_RESULTS["stranded"] = updated
+        _SCAN_RESULTS["ignored_intake"] = list(ignores)
+        _SCAN_RESULTS["stats"]["stranded_items"] = len(updated)
+        _SCAN_RESULTS["stats"]["ignored_intake_count"] = len(ignores)
 
 
 def load_config(include_secrets: bool = False) -> Dict[str, Any]:
@@ -1313,6 +1469,12 @@ def _job_can_retry(job_type: str, details: Dict[str, Any]) -> bool:
         return bool(d.get("series_id") is not None and d.get("target_root"))
     if jt == "bulk_delete_series":
         return bool(d.get("series_ids"))
+    if jt == "remove_seasons":
+        return bool(d.get("series_id") is not None and d.get("season_numbers"))
+    if jt == "remove_unimported_series":
+        return bool(isinstance(d.get("item"), dict) and d["item"].get("path"))
+    if jt == "intake_remove":
+        return bool(d.get("file_paths"))
     if jt == "hdd_defrag":
         return True
     return False
@@ -1553,6 +1715,33 @@ def retry_job(job_id: str) -> Dict[str, Any]:
             label,
             lambda j, s=sids, ae=add_ex: _run_bulk_delete_series(j, s, ae),
             {"series_ids": sids, "add_exclusion": add_ex},
+        )
+    elif jt == "remove_seasons":
+        sid = int(details["series_id"])
+        snums = [int(x) for x in (details.get("season_numbers") or [])]
+        unmon = bool(details.get("unmonitor_seasons", True))
+        new_jid = submit_job(
+            "remove_seasons",
+            label,
+            lambda j, s=sid, sn=snums, um=unmon: _run_remove_seasons(j, s, sn, um),
+            {"series_id": sid, "season_numbers": snums, "unmonitor_seasons": unmon},
+        )
+    elif jt == "remove_unimported_series":
+        item = dict(details.get("item") or {})
+        sfolders = details.get("season_folders")
+        new_jid = submit_job(
+            "remove_unimported_series",
+            label,
+            lambda j, it=item, sf=sfolders: _run_remove_unimported_series(j, it, sf),
+            {"item": item, "season_folders": sfolders},
+        )
+    elif jt == "intake_remove":
+        payload = dict(details)
+        new_jid = submit_job(
+            "intake_remove",
+            label,
+            lambda j, p=payload: _run_intake_remove(j, p),
+            payload,
         )
     elif jt == "hdd_defrag":
         if not is_admin():
@@ -4330,6 +4519,7 @@ def run_full_scan(job_id: Optional[str] = None) -> Dict[str, Any]:
     if job_id:
         check_job_cancelled(job_id)
         update_job(job_id, progress=65, message="Triaging stranded intake items...")
+    active_intake_ignores = list_intake_ignores()
     intake_buckets: Dict[str, List[Dict[str, Any]]] = {}
     for items in episode_groups.values():
         for it in items:
@@ -4338,6 +4528,8 @@ def run_full_scan(job_id: Optional[str] = None) -> Dict[str, Any]:
             if norm_key(it["path"]) in duplicate_paths:
                 continue
             if it["size_bytes"] < min_ep_bytes:
+                continue
+            if _is_intake_item_ignored(it.get("ep_meta") or {}, it.get("series_title") or "", active_intake_ignores):
                 continue
             if it["quality"] is None:
                 it["quality"] = inspect_video_quality(it["path"], use_mediainfo=False, size_bytes=it["size_bytes"])
@@ -4821,6 +5013,7 @@ def run_full_scan(job_id: Optional[str] = None) -> Dict[str, Any]:
         _SCAN_RESULTS["empty_folders"] = empty_folders
         _SCAN_RESULTS["stale_season_folders"] = stale_season_folders
         _SCAN_RESULTS["malformed_episodes"] = malformed_episodes
+        _SCAN_RESULTS["ignored_intake"] = active_intake_ignores
         _SCAN_RESULTS["stats"] = {
             "video_files_scanned": video_count,
             "duplicate_groups": len(duplicates),
@@ -4829,6 +5022,7 @@ def run_full_scan(job_id: Optional[str] = None) -> Dict[str, Any]:
             "empty_folders": len(empty_folders),
             "stale_season_folders": len(stale_season_folders),
             "malformed_episodes": len(malformed_episodes),
+            "ignored_intake_count": len(active_intake_ignores),
             "intake_purged": len(purged_intake),
         }
     return dict(_SCAN_RESULTS)
@@ -6139,8 +6333,14 @@ class SonarrCompanionHandler(http.server.BaseHTTPRequestHandler):
                 if not str(self.headers.get("User-Agent") or "").startswith("Python-urllib"):
                     _CLIENT_CONNECTED_EVENT.set()
                     _LAST_CLIENT_POLL_TS = time.time()
+                ignores_now = list_intake_ignores()
                 with SCAN_STATE_LOCK:
-                    self._send_json(dict(_SCAN_RESULTS))
+                    snap = dict(_SCAN_RESULTS)
+                    snap["ignored_intake"] = ignores_now
+                    st_copy = dict(snap.get("stats") or {})
+                    st_copy["ignored_intake_count"] = len(ignores_now)
+                    snap["stats"] = st_copy
+                self._send_json(snap)
                 return
 
             if path == "/api/drives/overview":
@@ -6331,6 +6531,108 @@ class SonarrCompanionHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json({"queued": queued, "deferred": deferred})
                 return
 
+            if path == "/api/intake/remove":
+                sid = str(body.get("id") or "")
+                req_paths = [norm_path(str(p)) for p in (body.get("file_paths") or []) if str(p).strip()]
+                with SCAN_STATE_LOCK:
+                    item = next((s for s in (_SCAN_RESULTS.get("stranded") or []) if s["id"] == sid), None)
+                    item = dict(item) if item else None
+                if not item:
+                    self._send_json({"error": "Stranded intake item not found. Run a fresh scan."}, status=404)
+                    return
+                all_item_files = [norm_path(str(f["path"])) for f in (item.get("files") or []) if f.get("path")]
+                if req_paths:
+                    allowed_keys = {norm_key(p) for p in all_item_files}
+                    target_files = [p for p in req_paths if norm_key(p) in allowed_keys]
+                else:
+                    target_files = all_item_files
+                if not target_files:
+                    self._send_json({"error": "No valid stranded intake files selected for removal."}, status=400)
+                    return
+                payload = {
+                    "stranded_id": sid,
+                    "title": item.get("title") or "Intake Item",
+                    "source_dir": item.get("source_dir") or "",
+                    "intake_root": item.get("intake_root") or "",
+                    "file_paths": target_files,
+                    "remove_all_in_bucket": len(target_files) >= len(all_item_files),
+                }
+                jid = submit_job(
+                    "intake_remove",
+                    f"Remove Intake: {payload['title']} ({len(target_files)} file(s))",
+                    lambda j, p=payload: _run_intake_remove(j, p),
+                    payload,
+                )
+                self._send_json({"job_id": jid, "count": len(target_files)})
+                return
+
+            if path == "/api/intake/ignore":
+                scope = str(body.get("scope") or "").strip().lower()
+                sid = str(body.get("id") or "")
+                season_nums = body.get("season_numbers")
+                episode_keys = body.get("episode_keys")
+                series_title = str(body.get("series_title") or "").strip()
+                item = None
+                if sid:
+                    with SCAN_STATE_LOCK:
+                        item = next((s for s in (_SCAN_RESULTS.get("stranded") or []) if s["id"] == sid), None)
+                        item = dict(item) if item else None
+                if item and not series_title:
+                    series_title = str(item.get("clean_title") or item.get("title") or "")
+                if not series_title:
+                    self._send_json({"error": "Series title is required."}, status=400)
+                    return
+
+                created_rules: List[Dict[str, Any]] = []
+                if scope == "series":
+                    created_rules.append(add_intake_ignore("series", series_title))
+                elif scope == "season":
+                    snums = [int(x) for x in (season_nums or []) if str(x).strip() != ""]
+                    if not snums and item:
+                        snums = sorted({
+                            int(f["ep_meta"]["season"])
+                            for f in (item.get("files") or [])
+                            if isinstance(f.get("ep_meta"), dict) and f["ep_meta"].get("season") is not None
+                        })
+                    if not snums:
+                        self._send_json({"error": "Select at least one season to ignore."}, status=400)
+                        return
+                    for sn in snums:
+                        created_rules.append(add_intake_ignore("season", series_title, season_num=sn))
+                elif scope == "episode":
+                    eks = [str(x).strip().upper() for x in (episode_keys or []) if str(x).strip()]
+                    if not eks and item:
+                        eks = sorted({
+                            str((f.get("ep_meta") or {}).get("key") or "").strip().upper()
+                            for f in (item.get("files") or [])
+                            if (f.get("ep_meta") or {}).get("key")
+                        })
+                    if not eks:
+                        self._send_json({"error": "Select at least one episode to ignore."}, status=400)
+                        return
+                    for ek in eks:
+                        created_rules.append(add_intake_ignore("episode", series_title, episode_key=ek))
+                else:
+                    self._send_json({"error": "Invalid scope (expected 'series', 'season', or 'episode')."}, status=400)
+                    return
+
+                all_ignores = list_intake_ignores()
+                _filter_cached_stranded_against_ignores(all_ignores)
+                self._send_json({"ok": True, "added": len(created_rules), "rules": created_rules, "ignored_intake": all_ignores})
+                return
+
+            if path == "/api/intake/unignore":
+                if bool(body.get("all", False)):
+                    res = clear_intake_ignores()
+                else:
+                    res = remove_intake_ignore(str(body.get("id") or ""))
+                all_ignores = list_intake_ignores()
+                with SCAN_STATE_LOCK:
+                    _SCAN_RESULTS["ignored_intake"] = all_ignores
+                    _SCAN_RESULTS["stats"]["ignored_intake_count"] = len(all_ignores)
+                self._send_json({"ok": True, **res, "ignored_intake": all_ignores})
+                return
+
             # Empty / No-Video Folder Pruning
             if path == "/api/empty_folders/prune":
                 paths_to_prune = body.get("paths") or []
@@ -6518,6 +6820,29 @@ class SonarrCompanionHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json({"job_id": jid})
                 return
 
+            if path == "/api/unimported_series/remove":
+                unimp_id = str(body.get("id") or "")
+                season_folders = body.get("season_folders")
+                with SCAN_STATE_LOCK:
+                    item = next((u for u in _SCAN_RESULTS.get("unimported_series") or [] if u["id"] == unimp_id), None)
+                    item = dict(item) if item else None
+                if not item:
+                    self._send_json({"error": "Unimported series folder not found. Run a fresh scan."}, status=404)
+                    return
+                lbl = (
+                    f"Remove {len(season_folders)} Season(s): {item['folder_name']}"
+                    if isinstance(season_folders, list) and season_folders
+                    else f"Remove Unimported Series: {item['folder_name']}"
+                )
+                jid = submit_job(
+                    "remove_unimported_series",
+                    lbl,
+                    lambda j, it=item, sf=season_folders: _run_remove_unimported_series(j, it, sf),
+                    {"item": item, "season_folders": season_folders},
+                )
+                self._send_json({"job_id": jid})
+                return
+
             # Drives Management: Toggle Ignore, Move Library -> Intake, Missing Folder actions
             if path == "/api/drives/toggle_ignore":
                 folder = norm_path(body.get("path") or "")
@@ -6696,6 +7021,30 @@ class SonarrCompanionHandler(http.server.BaseHTTPRequestHandler):
                     f"Quarantine & Delete {len(series_ids)} Series",
                     lambda j: _run_bulk_delete_series(j, series_ids, add_exclusion),
                     {"series_ids": list(series_ids), "add_exclusion": add_exclusion},
+                )
+                self._send_json({"job_id": jid})
+                return
+
+            if path == "/api/series/seasons":
+                sid = int(body.get("series_id") or 0)
+                if sid <= 0:
+                    raise ValueError("Valid series_id is required.")
+                self._send_json(get_series_seasons_detail(sid))
+                return
+
+            if path == "/api/series/remove_seasons":
+                sid = int(body.get("series_id") or 0)
+                snums = sorted({int(x) for x in (body.get("season_numbers") or [])})
+                unmon = bool(body.get("unmonitor_seasons", True))
+                if sid <= 0 or not snums:
+                    raise ValueError("Select a series and at least one season to remove.")
+                sobj = next((s for s in (_SONARR_CACHE.get("series") or []) if s.get("id") == sid), None)
+                stitle = sobj.get("title") if sobj else f"Series #{sid}"
+                jid = submit_job(
+                    "remove_seasons",
+                    f"Remove {len(snums)} Season(s): {stitle}",
+                    lambda j, s=sid, sn=snums, um=unmon: _run_remove_seasons(j, s, sn, um),
+                    {"series_id": sid, "season_numbers": snums, "unmonitor_seasons": unmon},
                 )
                 self._send_json({"job_id": jid})
                 return
@@ -7627,6 +7976,342 @@ def _run_bulk_delete_series(job_id: str, series_ids: List[int], add_exclusion: b
     except Exception:
         pass
     return {"deleted": deleted, "message": f"Quarantined and removed {deleted} series from Sonarr."}
+
+
+def get_series_seasons_detail(series_id: int) -> Dict[str, Any]:
+    """Fetches a Sonarr series' seasons with Sonarr stats and on-disk folder/size inspection."""
+    sobj = sonarr_request(f"/api/v3/series/{int(series_id)}")
+    if not isinstance(sobj, dict):
+        raise ValueError(f"Series #{series_id} not found in Sonarr.")
+    spath = norm_path(str(sobj.get("path") or ""))
+    ep_files = []
+    try:
+        ep_files = sonarr_request(f"/api/v3/episodefile?seriesId={int(series_id)}") or []
+    except Exception:
+        ep_files = []
+
+    files_by_season: Dict[int, List[Dict[str, Any]]] = {}
+    for ef in ep_files:
+        if isinstance(ef, dict) and ef.get("seasonNumber") is not None:
+            files_by_season.setdefault(int(ef["seasonNumber"]), []).append(ef)
+
+    seasons_out: List[Dict[str, Any]] = []
+    for s in (sobj.get("seasons") or []):
+        if not isinstance(s, dict) or s.get("seasonNumber") is None:
+            continue
+        snum = int(s["seasonNumber"])
+        stats = s.get("statistics") or {}
+        folder_name = format_season_folder(snum)
+        folder_path = norm_path(os.path.join(spath, folder_name)) if spath else ""
+        exists_on_disk = bool(folder_path and os.path.isdir(_win_long_path(folder_path)))
+        ef_list = files_by_season.get(snum) or []
+        ep_count = int(stats.get("episodeFileCount") or len(ef_list))
+        size_bytes = int(stats.get("sizeOnDisk") or sum(int(x.get("size") or 0) for x in ef_list))
+        if exists_on_disk and size_bytes == 0:
+            size_bytes = _dir_size_bytes(folder_path)
+        seasons_out.append(
+            {
+                "seasonNumber": snum,
+                "label": folder_name,
+                "monitored": bool(s.get("monitored", False)),
+                "episodeFileCount": ep_count,
+                "totalEpisodeCount": int(stats.get("totalEpisodeCount") or 0),
+                "sizeOnDisk": size_bytes,
+                "folderPath": folder_path,
+                "existsOnDisk": exists_on_disk,
+            }
+        )
+    seasons_out.sort(key=lambda x: x["seasonNumber"])
+    return {
+        "series": {
+            "id": sobj.get("id"),
+            "title": sobj.get("title", ""),
+            "year": sobj.get("year"),
+            "path": spath,
+            "monitored": bool(sobj.get("monitored", False)),
+        },
+        "seasons": seasons_out,
+    }
+
+
+def _run_remove_seasons(
+    job_id: str,
+    series_id: int,
+    season_numbers: List[int],
+    unmonitor_seasons: bool = True,
+) -> Dict[str, Any]:
+    """Quarantines selected season files/folders on disk, optionally unmonitors them in Sonarr, and rescans."""
+    target_nums = sorted({int(x) for x in season_numbers})
+    if not target_nums:
+        raise ValueError("No seasons selected for removal.")
+
+    sobj = sonarr_request(f"/api/v3/series/{int(series_id)}")
+    if not isinstance(sobj, dict):
+        raise ValueError(f"Series #{series_id} not found in Sonarr.")
+    title = str(sobj.get("title") or f"Series #{series_id}")
+    spath = norm_path(str(sobj.get("path") or ""))
+
+    cfg = load_config(include_secrets=True)
+    try:
+        active_torrents, _ = get_active_torrent_paths(cfg)
+    except Exception:
+        active_torrents = set()
+
+    ep_files = []
+    try:
+        ep_files = sonarr_request(f"/api/v3/episodefile?seriesId={int(series_id)}") or []
+    except Exception:
+        ep_files = []
+
+    target_set = set(target_nums)
+    paths_to_quarantine: List[str] = []
+    season_dirs_to_quarantine: List[str] = []
+
+    for snum in target_nums:
+        if spath:
+            sdir = norm_path(os.path.join(spath, format_season_folder(snum)))
+            if os.path.isdir(_win_long_path(sdir)):
+                season_dirs_to_quarantine.append(sdir)
+    sdir_keys = {norm_key(d) for d in season_dirs_to_quarantine}
+
+    for ef in ep_files:
+        if isinstance(ef, dict) and ef.get("seasonNumber") is not None and int(ef["seasonNumber"]) in target_set:
+            fp = norm_path(str(ef.get("path") or ""))
+            if fp and os.path.exists(_win_long_path(fp)):
+                # Skip individual files already inside a season directory we will quarantine as a whole
+                if not any(norm_key(fp).startswith(dk + "\\") for dk in sdir_keys):
+                    paths_to_quarantine.append(fp)
+
+    # Pre-check seeding and locks on every file to be quarantined
+    for d in season_dirs_to_quarantine:
+        for root, _, fns in os.walk(_win_long_path(d)):
+            for fn in fns:
+                fp = norm_path(os.path.join(root, fn))
+                if is_path_seeding(fp, active_torrents):
+                    raise OSError(f"Cannot remove season: file is actively seeding ({os.path.basename(fp)}).")
+                if is_file_locked(fp):
+                    raise OSError(f"Cannot remove season: file is locked ({os.path.basename(fp)}).")
+    for fp in paths_to_quarantine:
+        if is_path_seeding(fp, active_torrents):
+            raise OSError(f"Cannot remove season: file is actively seeding ({os.path.basename(fp)}).")
+        if is_file_locked(fp):
+            raise OSError(f"Cannot remove season: file is locked ({os.path.basename(fp)}).")
+
+    quarantined_cnt = 0
+    all_targets = season_dirs_to_quarantine + paths_to_quarantine
+    for idx, tp in enumerate(all_targets):
+        check_job_cancelled(job_id)
+        update_job(job_id, progress=10 + ((idx + 1) / max(1, len(all_targets))) * 65, message=f"Quarantining {os.path.basename(tp)}...")
+        quarantine_path(tp, reason=f"Removed season from Companion: {title}")
+        quarantined_cnt += 1
+
+    if unmonitor_seasons and isinstance(sobj.get("seasons"), list):
+        update_job(job_id, progress=82, message=f"Unmonitoring {len(target_nums)} season(s) in Sonarr...")
+        put_payload = dict(sobj)
+        for ro_key in ("statistics", "movieFile", "collection"):
+            put_payload.pop(ro_key, None)
+        new_seasons = []
+        for s in (put_payload.get("seasons") or []):
+            s_copy = dict(s)
+            s_copy.pop("statistics", None)
+            if s_copy.get("seasonNumber") is not None and int(s_copy["seasonNumber"]) in target_set:
+                s_copy["monitored"] = False
+            new_seasons.append(s_copy)
+        put_payload["seasons"] = new_seasons
+        sonarr_request(f"/api/v3/series/{int(series_id)}", method="PUT", payload=put_payload)
+
+    update_job(job_id, progress=92, message="Triggering Sonarr RescanSeries...")
+    trigger_sonarr_rescan(int(series_id))
+    try:
+        sync_sonarr_state(auto_merge_roots=False)
+    except Exception:
+        pass
+
+    return {
+        "series_id": int(series_id),
+        "removed_seasons": target_nums,
+        "quarantined_count": quarantined_cnt,
+        "unmonitored": unmonitor_seasons,
+        "message": (
+            f"Removed {len(target_nums)} season(s) from {title} ({quarantined_cnt} item(s) quarantined"
+            + (", unmonitored in Sonarr" if unmonitor_seasons else "")
+            + ")."
+        ),
+    }
+
+
+def _run_remove_unimported_series(
+    job_id: str,
+    item: Dict[str, Any],
+    season_folders: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """Quarantines an unimported series folder (or specific season subfolders inside it)."""
+    src_dir = norm_path(str(item.get("path") or ""))
+    if not src_dir or not os.path.isdir(_win_long_path(src_dir)):
+        raise FileNotFoundError(f"Unimported series folder not found: {src_dir}")
+
+    cfg = load_config(include_secrets=True)
+    try:
+        active_torrents, _ = get_active_torrent_paths(cfg)
+    except Exception:
+        active_torrents = set()
+
+    targets: List[str] = []
+    if season_folders:
+        for sf in season_folders:
+            cand = norm_path(os.path.join(src_dir, os.path.basename(str(sf))))
+            if os.path.isdir(_win_long_path(cand)):
+                targets.append(cand)
+    else:
+        targets = [src_dir]
+
+    if not targets:
+        raise ValueError("No matching folders found to remove.")
+
+    for t in targets:
+        for root, _, fns in os.walk(_win_long_path(t)):
+            for fn in fns:
+                fp = norm_path(os.path.join(root, fn))
+                if is_path_seeding(fp, active_torrents):
+                    raise OSError(f"Cannot remove folder: file is actively seeding ({os.path.basename(fp)}).")
+                if is_file_locked(fp):
+                    raise OSError(f"Cannot remove folder: file is locked ({os.path.basename(fp)}).")
+
+    quarantined = 0
+    for idx, t in enumerate(targets):
+        check_job_cancelled(job_id)
+        update_job(job_id, progress=15 + ((idx + 1) / max(1, len(targets))) * 75, message=f"Quarantining {os.path.basename(t)}...")
+        quarantine_path(t, reason=f"Removed unimported series from Companion: {item.get('folder_name', '')}")
+        quarantined += 1
+
+    # Check if any video files remain in src_dir
+    still_has_video = False
+    if os.path.isdir(_win_long_path(src_dir)):
+        for root, _, fns in os.walk(_win_long_path(src_dir)):
+            for fn in fns:
+                if os.path.splitext(fn)[1].lower() in VIDEO_EXTENSIONS and not is_sample_video_file(os.path.join(root, fn)):
+                    still_has_video = True
+                    break
+            if still_has_video:
+                break
+        if not still_has_video:
+            shutil.rmtree(_win_long_path(src_dir), ignore_errors=True)
+
+    if not still_has_video:
+        with SCAN_STATE_LOCK:
+            _SCAN_RESULTS["unimported_series"] = [
+                u for u in (_SCAN_RESULTS.get("unimported_series") or []) if u["id"] != item.get("id")
+            ]
+            _SCAN_RESULTS["stats"]["unimported_series"] = len(_SCAN_RESULTS.get("unimported_series") or [])
+
+    return {
+        "quarantined": quarantined,
+        "removed_folder": not still_has_video,
+        "message": f"Quarantined {item.get('folder_name', os.path.basename(src_dir))} ({quarantined} item(s)).",
+    }
+
+
+def _run_intake_remove(job_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Quarantines selected stranded intake episode(s) or an entire season pack and cleans empty intake dirs."""
+    file_paths = [norm_path(p) for p in (payload.get("file_paths") or []) if p]
+    source_dir = norm_path(str(payload.get("source_dir") or ""))
+    intake_root = norm_path(str(payload.get("intake_root") or ""))
+    stranded_id = str(payload.get("stranded_id") or "")
+    title = str(payload.get("title") or "Intake Item")
+    remove_all = bool(payload.get("remove_all_in_bucket", False))
+
+    cfg = load_config(include_secrets=True)
+    stop_roots = {norm_key(p) for p in (cfg.get("library_folders") or []) + (cfg.get("intake_folders") or []) if p}
+    if cfg.get("default_staging_folder"):
+        stop_roots.add(norm_key(cfg["default_staging_folder"]))
+    if intake_root:
+        stop_roots.add(norm_key(intake_root))
+
+    try:
+        active_torrents, _ = get_active_torrent_paths(cfg)
+    except Exception:
+        active_torrents = set()
+
+    for fp in file_paths:
+        if os.path.exists(_win_long_path(fp)):
+            if is_path_seeding(fp, active_torrents):
+                raise OSError(f"Cannot remove stranded intake: file is actively seeding ({os.path.basename(fp)}).")
+            if is_file_locked(fp):
+                raise OSError(f"Cannot remove stranded intake: file is locked ({os.path.basename(fp)}).")
+
+    removed_cnt = 0
+    removed_keys: Set[str] = set()
+    for idx, fp in enumerate(file_paths):
+        check_job_cancelled(job_id)
+        if not os.path.exists(_win_long_path(fp)):
+            removed_keys.add(norm_key(fp))
+            continue
+        update_job(job_id, progress=10 + ((idx + 1) / max(1, len(file_paths))) * 65, message=f"Quarantining {os.path.basename(fp)}...")
+        # Quarantine matching subtitles alongside the video file
+        src_dir = os.path.dirname(fp)
+        src_stem = os.path.splitext(os.path.basename(fp))[0].lower()
+        if os.path.isdir(_win_long_path(src_dir)):
+            try:
+                for sub_fn in os.listdir(_win_long_path(src_dir)):
+                    sub_fp = norm_path(os.path.join(src_dir, sub_fn))
+                    sub_ext = os.path.splitext(sub_fn)[1].lower()
+                    if sub_ext in SUBTITLE_EXTENSIONS and sub_fn.lower().startswith(src_stem):
+                        try:
+                            quarantine_path(sub_fp, reason=f"Stranded intake subtitle removed: {title}")
+                        except Exception:
+                            pass
+            except OSError:
+                pass
+        quarantine_path(fp, reason=f"Stranded intake removed: {title}")
+        removed_cnt += 1
+        removed_keys.add(norm_key(fp))
+
+    # Clean leftover clutter & empty ancestors if source_dir is a subfolder of intake_root and has no remaining videos
+    if source_dir and norm_key(source_dir) != norm_key(intake_root) and os.path.isdir(_win_long_path(source_dir)):
+        rem_vids = 0
+        for root, _, fns in os.walk(_win_long_path(source_dir)):
+            for fn in fns:
+                fp = norm_path(os.path.join(root, fn))
+                if os.path.splitext(fn)[1].lower() in VIDEO_EXTENSIONS and not is_sample_video_file(fp):
+                    rem_vids += 1
+        if rem_vids == 0:
+            if remove_all:
+                update_job(job_id, progress=85, message="Cleaning leftover intake clutter...")
+                for root, _, fns in os.walk(_win_long_path(source_dir)):
+                    for fn in fns:
+                        fp = norm_path(os.path.join(root, fn))
+                        try:
+                            quarantine_path(fp, reason=f"Leftover intake clutter removed: {title}")
+                        except Exception:
+                            pass
+            _prune_empty_ancestors(source_dir, stop_roots)
+
+    with SCAN_STATE_LOCK:
+        updated_stranded: List[Dict[str, Any]] = []
+        for s in (_SCAN_RESULTS.get("stranded") or []):
+            if s["id"] != stranded_id:
+                updated_stranded.append(s)
+                continue
+            rem_files = [f for f in (s.get("files") or []) if norm_key(str(f.get("path") or "")) not in removed_keys]
+            if not rem_files:
+                continue
+            s_copy = dict(s)
+            s_copy["files"] = rem_files
+            s_copy["kind"] = "season_pack" if len(rem_files) > 1 else "episode"
+            s_copy["episode_summary"] = (
+                f"{len(rem_files)} episodes"
+                if len(rem_files) > 1
+                else str((rem_files[0].get("ep_meta") or {}).get("key") or "")
+            )
+            s_copy["total_bytes"] = sum(int(f.get("size_bytes") or 0) for f in rem_files)
+            updated_stranded.append(s_copy)
+        _SCAN_RESULTS["stranded"] = updated_stranded
+        _SCAN_RESULTS["stats"]["stranded_items"] = len(updated_stranded)
+
+    return {
+        "removed": removed_cnt,
+        "message": f"Quarantined {removed_cnt} stranded intake file(s) from {title}.",
+    }
 
 
 # ---------------------------------------------------------------------------

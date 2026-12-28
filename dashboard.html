@@ -730,7 +730,7 @@
         <span class="brand-logo" aria-hidden="true">S</span>
         <div>
           <span class="brand-text">Sonarr</span>
-          <span class="brand-sub">Companion <span id="versionBadge">v1.2.1</span></span>
+          <span class="brand-sub">Companion <span id="versionBadge">v1.2.2</span></span>
         </div>
       </div>
 
@@ -864,6 +864,18 @@
           </div>
         </div>
         <div id="intakeContainer"></div>
+      </div>
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2>Ignored Stranded Intake Rules (Series / Season / Episode)</h2>
+            <div class="muted">Stranded intake items matching these rules are skipped automatically during scans. Click Un-ignore to restore them on the next scan.</div>
+          </div>
+          <div class="toolbar">
+            <button id="btnClearAllIntakeIgnores" type="button" class="btn-sm btn-secondary">Clear All Ignores</button>
+          </div>
+        </div>
+        <div id="ignoredIntakeContainer"></div>
       </div>
     </section>
 
@@ -1405,6 +1417,71 @@
     </div>
   </dialog>
 
+  <!-- REMOVE SERIES / SEASONS MODAL -->
+  <dialog id="dlgRemoveSeriesSeasons" class="app-dialog" closedby="any" aria-labelledby="dlgRemoveSeriesSeasonsTitle">
+    <div class="modal-header">
+      <h3 id="dlgRemoveSeriesSeasonsTitle">Remove Series or Seasons</h3>
+      <button type="button" class="btn-secondary btn-sm" data-close-dialog="dlgRemoveSeriesSeasons">Close</button>
+    </div>
+    <div class="modal-body">
+      <div id="removeSeriesHeaderInfo" class="muted mono" style="margin-bottom:10px;"></div>
+      <div class="card" style="margin-bottom:12px;">
+        <div class="card-header"><h3>Remove Specific Season(s)</h3></div>
+        <div class="muted" style="margin-bottom:8px;">Selected season files/folders are moved safely to Quarantine (never hard-deleted).</div>
+        <div id="removeSeriesSeasonsList" style="max-height:240px; overflow-y:auto; margin-bottom:10px;"></div>
+        <label class="checkbox-row" style="margin-bottom:10px;">
+          <input id="chkUnmonitorRemovedSeasons" type="checkbox" checked>
+          <span>Unmonitor removed season(s) in Sonarr (prevents automatic re-download)</span>
+        </label>
+        <button id="btnConfirmRemoveSeasons" type="button" class="btn-warn">Remove Selected Season(s)</button>
+      </div>
+      <div class="card" style="border-color:var(--danger);">
+        <div class="card-header"><h3>Remove Entire Series</h3></div>
+        <div class="muted" style="margin-bottom:8px;">Quarantines the entire series folder on disk and removes the series from Sonarr.</div>
+        <label class="checkbox-row" style="margin-bottom:10px;">
+          <input id="chkRemoveSeriesExclude" type="checkbox">
+          <span>Add Import List Exclusion in Sonarr</span>
+        </label>
+        <button id="btnConfirmRemoveEntireSeries" type="button" class="btn-danger">Quarantine &amp; Remove Entire Series</button>
+      </div>
+    </div>
+    <div class="modal-footer-bar">
+      <button type="button" class="btn-secondary" data-close-dialog="dlgRemoveSeriesSeasons">Cancel</button>
+    </div>
+  </dialog>
+
+  <!-- STRANDED INTAKE REMOVE / IGNORE MODAL (SERIES / SEASON / EPISODE) -->
+  <dialog id="dlgIntakeManage" class="app-dialog" closedby="any" aria-labelledby="dlgIntakeManageTitle">
+    <div class="modal-header">
+      <h3 id="dlgIntakeManageTitle">Remove or Ignore Stranded Intake</h3>
+      <button type="button" class="btn-secondary btn-sm" data-close-dialog="dlgIntakeManage">Close</button>
+    </div>
+    <div class="modal-body">
+      <div id="intakeManageHeaderInfo" class="muted mono" style="margin-bottom:10px;"></div>
+      <div class="form-row" style="margin-bottom:10px;">
+        <label for="selIntakeManageScope">Scope</label>
+        <select id="selIntakeManageScope">
+          <option value="series">Entire Series (all seasons/episodes in this item)</option>
+          <option value="season">Specific Season(s)</option>
+          <option value="episode">Specific Episode(s)</option>
+        </select>
+      </div>
+      <div id="intakeManageSeasonWrap" style="display:none; margin-bottom:10px;">
+        <div class="muted" style="margin-bottom:6px;">Select season(s) to ignore or remove:</div>
+        <div id="intakeManageSeasonsList" style="max-height:180px; overflow-y:auto;"></div>
+      </div>
+      <div id="intakeManageEpisodeWrap" style="display:none; margin-bottom:10px;">
+        <div class="muted" style="margin-bottom:6px;">Select episode(s) to ignore or remove:</div>
+        <div id="intakeManageEpisodesList" style="max-height:220px; overflow-y:auto;"></div>
+      </div>
+    </div>
+    <div class="modal-footer-bar">
+      <button type="button" class="btn-secondary" data-close-dialog="dlgIntakeManage">Cancel</button>
+      <button id="btnConfirmIntakeIgnore" type="button" class="btn-primary">Ignore Selected</button>
+      <button id="btnConfirmIntakeRemove" type="button" class="btn-danger">Remove (Quarantine) Selected</button>
+    </div>
+  </dialog>
+
   <!-- OPT-IN GITHUB UPDATE CHECK DIALOG (RADARR STYLE) -->
   <dialog id="dlgUpdateCheck" class="app-dialog modal-sm" closedby="any" aria-labelledby="dlgUpdateCheckTitle">
     <div class="modal-header">
@@ -1416,7 +1493,7 @@
       Confirm below to make a single read-only check against GitHub Releases (no personal data is sent).
     </p>
     <div id="updateCheckModalResult" class="naming-box">
-      Current Version: <strong id="updateCheckModalVersion">v1.2.1</strong> &mdash; Ready to check.
+      Current Version: <strong id="updateCheckModalVersion">v1.2.2</strong> &mdash; Ready to check.
     </div>
     <div class="modal-footer-bar">
       <button type="button" class="btn-secondary" data-close-dialog="dlgUpdateCheck">Cancel</button>
@@ -1445,8 +1522,10 @@
 
     const state = {
       config: {},
-      scan: { duplicates: [], stranded: [], unimported_series: [], empty_folders: [], stale_season_folders: [], malformed_episodes: [], stats: {} },
+      scan: { duplicates: [], stranded: [], unimported_series: [], empty_folders: [], stale_season_folders: [], malformed_episodes: [], ignored_intake: [], stats: {} },
       importModal: { unimportedId: "", strandedId: "", folderName: "", folderPath: "", rootFolder: "", candidates: [], selectedTvdbId: null },
+      removeSeriesModal: { seriesId: 0, title: "", path: "", seasons: [] },
+      intakeManageModal: { strandedId: "", item: null },
       drives: { library_folders: [], intake_folders: [], missing_prompts: [], missing_ignored: [], drives: [] },
       groups: { custom_groups: [], tag_groups: [], network_groups: [], genre_groups: [], series: [], root_folders: [] },
       routing: { rules: [], proposals: [] },
@@ -1634,6 +1713,7 @@
         renderDuplicates();
         renderUnimportedSeries();
         renderIntake();
+        renderIgnoredIntake();
         renderEmptyFolders();
       } catch (e) {
         toast("Failed to load scan results: " + e.message, "err");
@@ -1777,8 +1857,8 @@
           + (u.duplicate_count > 0 ? ` • <strong>${u.duplicate_count} duplicate(s)</strong>` : "")
           + (u.unique_count > 0 ? ` • ${u.unique_count} unique` : "");
         const actionBtn = isDup
-          ? `<button type="button" class="btn-sm btn-warn" data-reconcile-unimported="${esc(u.id)}">Reconcile &amp; Prune</button>`
-          : `<button type="button" class="btn-sm btn-primary" data-import-unimported="${esc(u.id)}">Import into Sonarr</button>`;
+          ? `<div class="toolbar" style="gap:6px;"><button type="button" class="btn-sm btn-warn" data-reconcile-unimported="${esc(u.id)}">Reconcile &amp; Prune</button><button type="button" class="btn-sm btn-danger" data-remove-unimported="${esc(u.id)}">Remove</button></div>`
+          : `<div class="toolbar" style="gap:6px;"><button type="button" class="btn-sm btn-primary" data-import-unimported="${esc(u.id)}">Import into Sonarr</button><button type="button" class="btn-sm btn-danger" data-remove-unimported="${esc(u.id)}">Remove</button></div>`;
         html += `<tr>
           <td><strong>${esc(u.folder_name)}</strong><div class="muted mono">${esc(u.path)}</div>${matchInfo}</td>
           <td class="muted">${dupSummary}</td>
@@ -1788,6 +1868,100 @@
       }
       html += "</tbody></table>";
       el.innerHTML = html;
+    }
+
+    function renderIgnoredIntake() {
+      const list = state.scan.ignored_intake || [];
+      const el = $("ignoredIntakeContainer");
+      if (!list.length) {
+        el.innerHTML = '<div class="empty-state">No ignored stranded intake rules.</div>';
+        return;
+      }
+      let html = '<table><thead><tr><th>Scope</th><th>Rule</th><th>Added</th><th>Action</th></tr></thead><tbody>';
+      for (const ig of list) {
+        const scCls = ig.scope === "series" ? "danger" : (ig.scope === "season" ? "warn" : "info");
+        html += `<tr>
+          <td><span class="pill ${scCls}">${esc(String(ig.scope || "").toUpperCase())}</span></td>
+          <td><strong>${esc(ig.display_label)}</strong></td>
+          <td class="muted mono">${esc(ig.created_at || "")}</td>
+          <td><button type="button" class="btn-sm btn-secondary" data-unignore-intake="${esc(ig.id)}">Un-ignore</button></td>
+        </tr>`;
+      }
+      html += "</tbody></table>";
+      el.innerHTML = html;
+    }
+
+    function syncIntakeManageScopeUi() {
+      const sc = $("selIntakeManageScope").value;
+      $("intakeManageSeasonWrap").style.display = sc === "season" ? "" : "none";
+      $("intakeManageEpisodeWrap").style.display = sc === "episode" ? "" : "none";
+    }
+
+    function openIntakeManageModal(item) {
+      state.intakeManageModal = { strandedId: item.id, item };
+      const files = item.files || [];
+      $("intakeManageHeaderInfo").textContent = `${item.title} (${item.episode_summary}) — ${item.source_dir}`;
+
+      const seasonMap = new Map();
+      for (const f of files) {
+        const snum = (f.ep_meta && f.ep_meta.season !== null && f.ep_meta.season !== undefined) ? Math.floor(Number(f.ep_meta.season)) : null;
+        if (snum !== null) {
+          seasonMap.set(snum, (seasonMap.get(snum) || 0) + 1);
+        }
+      }
+      const seasonNums = Array.from(seasonMap.keys()).sort((a, b) => a - b);
+      $("intakeManageSeasonsList").innerHTML = seasonNums.length
+        ? seasonNums.map((sn) => {
+            const lbl = sn === 0 ? "Specials" : `Season ${String(sn).padStart(2, "0")}`;
+            return `<label class="checkbox-row" style="margin-bottom:6px;"><input type="checkbox" class="chk-intake-season" value="${sn}" checked><span>${esc(lbl)} (${seasonMap.get(sn)} episode(s))</span></label>`;
+          }).join("")
+        : '<div class="muted">No parsed season numbers available for this item.</div>';
+
+      $("intakeManageEpisodesList").innerHTML = files.map((f) => {
+        const ek = (f.ep_meta && f.ep_meta.key) ? f.ep_meta.key : "";
+        const fn = String(f.path || "").split("\\").pop();
+        return `<label class="checkbox-row" style="margin-bottom:6px;"><input type="checkbox" class="chk-intake-ep" value="${esc(f.path)}" data-ep-key="${esc(ek)}" checked><span class="mono"><span class="pill info">${esc(ek || "FILE")}</span> ${esc(fn)} (${fmtBytes(f.size_bytes)})</span></label>`;
+      }).join("");
+
+      $("selIntakeManageScope").value = files.length > 1 ? "season" : "episode";
+      if (files.length > 1 && !seasonNums.length) $("selIntakeManageScope").value = "series";
+      syncIntakeManageScopeUi();
+      $("dlgIntakeManage").showModal();
+    }
+
+    async function openRemoveSeriesSeasonsModal(seriesId) {
+      $("removeSeriesHeaderInfo").textContent = "Loading series seasons from Sonarr...";
+      $("removeSeriesSeasonsList").innerHTML = '<div class="muted">Loading...</div>';
+      $("chkUnmonitorRemovedSeasons").checked = true;
+      $("chkRemoveSeriesExclude").checked = false;
+      $("dlgRemoveSeriesSeasons").showModal();
+      try {
+        const data = await api("/api/series/seasons", "POST", { series_id: seriesId });
+        const s = data.series || {};
+        const seasons = data.seasons || [];
+        state.removeSeriesModal = { seriesId: s.id || seriesId, title: s.title || "", path: s.path || "", seasons };
+        $("removeSeriesHeaderInfo").textContent = `${s.title || "Series"} ${s.year ? "(" + s.year + ")" : ""} — ${s.path || ""}`;
+        if (!seasons.length) {
+          $("removeSeriesSeasonsList").innerHTML = '<div class="empty-state">No seasons found for this series.</div>';
+          return;
+        }
+        let html = '<table><thead><tr><th>Sel</th><th>Season</th><th>Episodes</th><th>Size</th><th>Status</th></tr></thead><tbody>';
+        for (const sn of seasons) {
+          const monPill = sn.monitored ? '<span class="pill ok">Monitored</span>' : '<span class="pill">Unmonitored</span>';
+          const diskPill = sn.existsOnDisk ? '<span class="pill info">On Disk</span>' : '<span class="pill">No Folder</span>';
+          html += `<tr>
+            <td><input type="checkbox" class="chk-rm-season" value="${sn.seasonNumber}"></td>
+            <td><strong>${esc(sn.label)}</strong></td>
+            <td>${sn.episodeFileCount} / ${sn.totalEpisodeCount || sn.episodeFileCount}</td>
+            <td>${fmtBytes(sn.sizeOnDisk)}</td>
+            <td>${monPill} ${diskPill}</td>
+          </tr>`;
+        }
+        html += "</tbody></table>";
+        $("removeSeriesSeasonsList").innerHTML = html;
+      } catch (err) {
+        $("removeSeriesSeasonsList").innerHTML = `<div class="pill danger">${esc(err.message)}</div>`;
+      }
     }
 
     function renderIntake() {
@@ -1816,7 +1990,10 @@
         let actionCell = "";
         if (s.route_mode === "sonarr_series") {
           destCell = `<div class="mono">${esc(s.dest_series_dir)}</div><span class="pill ok">SONARR MATCH</span>`;
-          actionCell = `<button type="button" class="btn-sm btn-success" data-route-intake="${esc(s.id)}">Route</button>`;
+          actionCell = `<div class="toolbar" style="gap:6px;">
+            <button type="button" class="btn-sm btn-success" data-route-intake="${esc(s.id)}">Route</button>
+            <button type="button" class="btn-sm btn-secondary" data-manage-intake="${esc(s.id)}">Remove / Ignore</button>
+          </div>`;
         } else {
           const roots = s.available_roots || [];
           if (roots.length) {
@@ -1828,6 +2005,7 @@
           actionCell = `<div class="toolbar" style="gap:6px;">
             <button type="button" class="btn-sm btn-primary" data-import-stranded="${esc(s.id)}">Import &amp; Route</button>
             <button type="button" class="btn-sm btn-success" data-route-intake="${esc(s.id)}" ${roots.length ? "" : "disabled"}>Route to Folder</button>
+            <button type="button" class="btn-sm btn-secondary" data-manage-intake="${esc(s.id)}">Remove / Ignore</button>
           </div>`;
         }
         html += `<tr>
@@ -1840,6 +2018,100 @@
       }
       html += "</tbody></table>";
       el.innerHTML = html;
+    }
+
+    function renderIgnoredIntake() {
+      const list = state.scan.ignored_intake || [];
+      const el = $("ignoredIntakeContainer");
+      if (!list.length) {
+        el.innerHTML = '<div class="empty-state">No ignored stranded intake rules.</div>';
+        return;
+      }
+      let html = '<table><thead><tr><th>Scope</th><th>Rule</th><th>Added</th><th>Action</th></tr></thead><tbody>';
+      for (const ig of list) {
+        const scCls = ig.scope === "series" ? "danger" : (ig.scope === "season" ? "warn" : "info");
+        html += `<tr>
+          <td><span class="pill ${scCls}">${esc(String(ig.scope || "").toUpperCase())}</span></td>
+          <td><strong>${esc(ig.display_label)}</strong></td>
+          <td class="muted mono">${esc(ig.created_at || "")}</td>
+          <td><button type="button" class="btn-sm btn-secondary" data-unignore-intake="${esc(ig.id)}">Un-ignore</button></td>
+        </tr>`;
+      }
+      html += "</tbody></table>";
+      el.innerHTML = html;
+    }
+
+    function syncIntakeManageScopeUi() {
+      const sc = $("selIntakeManageScope").value;
+      $("intakeManageSeasonWrap").style.display = sc === "season" ? "" : "none";
+      $("intakeManageEpisodeWrap").style.display = sc === "episode" ? "" : "none";
+    }
+
+    function openIntakeManageModal(item) {
+      state.intakeManageModal = { strandedId: item.id, item };
+      const files = item.files || [];
+      $("intakeManageHeaderInfo").textContent = `${item.title} (${item.episode_summary}) — ${item.source_dir}`;
+
+      const seasonMap = new Map();
+      for (const f of files) {
+        const snum = (f.ep_meta && f.ep_meta.season !== null && f.ep_meta.season !== undefined) ? Math.floor(Number(f.ep_meta.season)) : null;
+        if (snum !== null) {
+          seasonMap.set(snum, (seasonMap.get(snum) || 0) + 1);
+        }
+      }
+      const seasonNums = Array.from(seasonMap.keys()).sort((a, b) => a - b);
+      $("intakeManageSeasonsList").innerHTML = seasonNums.length
+        ? seasonNums.map((sn) => {
+            const lbl = sn === 0 ? "Specials" : `Season ${String(sn).padStart(2, "0")}`;
+            return `<label class="checkbox-row" style="margin-bottom:6px;"><input type="checkbox" class="chk-intake-season" value="${sn}" checked><span>${esc(lbl)} (${seasonMap.get(sn)} episode(s))</span></label>`;
+          }).join("")
+        : '<div class="muted">No parsed season numbers available for this item.</div>';
+
+      $("intakeManageEpisodesList").innerHTML = files.map((f) => {
+        const ek = (f.ep_meta && f.ep_meta.key) ? f.ep_meta.key : "";
+        const fn = String(f.path || "").split("\\").pop();
+        return `<label class="checkbox-row" style="margin-bottom:6px;"><input type="checkbox" class="chk-intake-ep" value="${esc(f.path)}" data-ep-key="${esc(ek)}" checked><span class="mono"><span class="pill info">${esc(ek || "FILE")}</span> ${esc(fn)} (${fmtBytes(f.size_bytes)})</span></label>`;
+      }).join("");
+
+      $("selIntakeManageScope").value = files.length > 1 ? "season" : "episode";
+      if (files.length > 1 && !seasonNums.length) $("selIntakeManageScope").value = "series";
+      syncIntakeManageScopeUi();
+      $("dlgIntakeManage").showModal();
+    }
+
+    async function openRemoveSeriesSeasonsModal(seriesId) {
+      $("removeSeriesHeaderInfo").textContent = "Loading series seasons from Sonarr...";
+      $("removeSeriesSeasonsList").innerHTML = '<div class="muted">Loading...</div>';
+      $("chkUnmonitorRemovedSeasons").checked = true;
+      $("chkRemoveSeriesExclude").checked = false;
+      $("dlgRemoveSeriesSeasons").showModal();
+      try {
+        const data = await api("/api/series/seasons", "POST", { series_id: seriesId });
+        const s = data.series || {};
+        const seasons = data.seasons || [];
+        state.removeSeriesModal = { seriesId: s.id || seriesId, title: s.title || "", path: s.path || "", seasons };
+        $("removeSeriesHeaderInfo").textContent = `${s.title || "Series"} ${s.year ? "(" + s.year + ")" : ""} — ${s.path || ""}`;
+        if (!seasons.length) {
+          $("removeSeriesSeasonsList").innerHTML = '<div class="empty-state">No seasons found for this series.</div>';
+          return;
+        }
+        let html = '<table><thead><tr><th>Sel</th><th>Season</th><th>Episodes</th><th>Size</th><th>Status</th></tr></thead><tbody>';
+        for (const sn of seasons) {
+          const monPill = sn.monitored ? '<span class="pill ok">Monitored</span>' : '<span class="pill">Unmonitored</span>';
+          const diskPill = sn.existsOnDisk ? '<span class="pill info">On Disk</span>' : '<span class="pill">No Folder</span>';
+          html += `<tr>
+            <td><input type="checkbox" class="chk-rm-season" value="${sn.seasonNumber}"></td>
+            <td><strong>${esc(sn.label)}</strong></td>
+            <td>${sn.episodeFileCount} / ${sn.totalEpisodeCount || sn.episodeFileCount}</td>
+            <td>${fmtBytes(sn.sizeOnDisk)}</td>
+            <td>${monPill} ${diskPill}</td>
+          </tr>`;
+        }
+        html += "</tbody></table>";
+        $("removeSeriesSeasonsList").innerHTML = html;
+      } catch (err) {
+        $("removeSeriesSeasonsList").innerHTML = `<div class="pill danger">${esc(err.message)}</div>`;
+      }
     }
 
     function renderEmptyFolders() {
@@ -2274,7 +2546,12 @@
             <td class="mono">${esc(s.path)}</td>
             <td><span class="pill">${esc(s.seriesType)}</span> <span class="pill">${esc(s.status)}</span></td>
             <td>${fmtBytes(s.sizeOnDisk)}</td>
-            <td><button type="button" class="btn-sm" data-ignore-series="${s.id}" data-ignore-action="${s.ignored ? "restore" : "ignore"}" data-series-title="${esc(s.title)}" data-series-path="${esc(s.path)}">${s.ignored ? "Restore" : "Ignore"}</button></td>
+            <td>
+              <div class="toolbar" style="gap:6px;">
+                <button type="button" class="btn-sm btn-danger" data-remove-series-seasons="${s.id}">Remove / Seasons</button>
+                <button type="button" class="btn-sm" data-ignore-series="${s.id}" data-ignore-action="${s.ignored ? "restore" : "ignore"}" data-series-title="${esc(s.title)}" data-series-path="${esc(s.path)}">${s.ignored ? "Restore" : "Ignore"}</button>
+              </div>
+            </td>
           </tr>`;
         }
         sh += "</tbody></table>";
@@ -2322,6 +2599,100 @@
       }
       html += "</tbody></table>";
       el.innerHTML = html;
+    }
+
+    function renderIgnoredIntake() {
+      const list = state.scan.ignored_intake || [];
+      const el = $("ignoredIntakeContainer");
+      if (!list.length) {
+        el.innerHTML = '<div class="empty-state">No ignored stranded intake rules.</div>';
+        return;
+      }
+      let html = '<table><thead><tr><th>Scope</th><th>Rule</th><th>Added</th><th>Action</th></tr></thead><tbody>';
+      for (const ig of list) {
+        const scCls = ig.scope === "series" ? "danger" : (ig.scope === "season" ? "warn" : "info");
+        html += `<tr>
+          <td><span class="pill ${scCls}">${esc(String(ig.scope || "").toUpperCase())}</span></td>
+          <td><strong>${esc(ig.display_label)}</strong></td>
+          <td class="muted mono">${esc(ig.created_at || "")}</td>
+          <td><button type="button" class="btn-sm btn-secondary" data-unignore-intake="${esc(ig.id)}">Un-ignore</button></td>
+        </tr>`;
+      }
+      html += "</tbody></table>";
+      el.innerHTML = html;
+    }
+
+    function syncIntakeManageScopeUi() {
+      const sc = $("selIntakeManageScope").value;
+      $("intakeManageSeasonWrap").style.display = sc === "season" ? "" : "none";
+      $("intakeManageEpisodeWrap").style.display = sc === "episode" ? "" : "none";
+    }
+
+    function openIntakeManageModal(item) {
+      state.intakeManageModal = { strandedId: item.id, item };
+      const files = item.files || [];
+      $("intakeManageHeaderInfo").textContent = `${item.title} (${item.episode_summary}) — ${item.source_dir}`;
+
+      const seasonMap = new Map();
+      for (const f of files) {
+        const snum = (f.ep_meta && f.ep_meta.season !== null && f.ep_meta.season !== undefined) ? Math.floor(Number(f.ep_meta.season)) : null;
+        if (snum !== null) {
+          seasonMap.set(snum, (seasonMap.get(snum) || 0) + 1);
+        }
+      }
+      const seasonNums = Array.from(seasonMap.keys()).sort((a, b) => a - b);
+      $("intakeManageSeasonsList").innerHTML = seasonNums.length
+        ? seasonNums.map((sn) => {
+            const lbl = sn === 0 ? "Specials" : `Season ${String(sn).padStart(2, "0")}`;
+            return `<label class="checkbox-row" style="margin-bottom:6px;"><input type="checkbox" class="chk-intake-season" value="${sn}" checked><span>${esc(lbl)} (${seasonMap.get(sn)} episode(s))</span></label>`;
+          }).join("")
+        : '<div class="muted">No parsed season numbers available for this item.</div>';
+
+      $("intakeManageEpisodesList").innerHTML = files.map((f) => {
+        const ek = (f.ep_meta && f.ep_meta.key) ? f.ep_meta.key : "";
+        const fn = String(f.path || "").split("\\").pop();
+        return `<label class="checkbox-row" style="margin-bottom:6px;"><input type="checkbox" class="chk-intake-ep" value="${esc(f.path)}" data-ep-key="${esc(ek)}" checked><span class="mono"><span class="pill info">${esc(ek || "FILE")}</span> ${esc(fn)} (${fmtBytes(f.size_bytes)})</span></label>`;
+      }).join("");
+
+      $("selIntakeManageScope").value = files.length > 1 ? "season" : "episode";
+      if (files.length > 1 && !seasonNums.length) $("selIntakeManageScope").value = "series";
+      syncIntakeManageScopeUi();
+      $("dlgIntakeManage").showModal();
+    }
+
+    async function openRemoveSeriesSeasonsModal(seriesId) {
+      $("removeSeriesHeaderInfo").textContent = "Loading series seasons from Sonarr...";
+      $("removeSeriesSeasonsList").innerHTML = '<div class="muted">Loading...</div>';
+      $("chkUnmonitorRemovedSeasons").checked = true;
+      $("chkRemoveSeriesExclude").checked = false;
+      $("dlgRemoveSeriesSeasons").showModal();
+      try {
+        const data = await api("/api/series/seasons", "POST", { series_id: seriesId });
+        const s = data.series || {};
+        const seasons = data.seasons || [];
+        state.removeSeriesModal = { seriesId: s.id || seriesId, title: s.title || "", path: s.path || "", seasons };
+        $("removeSeriesHeaderInfo").textContent = `${s.title || "Series"} ${s.year ? "(" + s.year + ")" : ""} — ${s.path || ""}`;
+        if (!seasons.length) {
+          $("removeSeriesSeasonsList").innerHTML = '<div class="empty-state">No seasons found for this series.</div>';
+          return;
+        }
+        let html = '<table><thead><tr><th>Sel</th><th>Season</th><th>Episodes</th><th>Size</th><th>Status</th></tr></thead><tbody>';
+        for (const sn of seasons) {
+          const monPill = sn.monitored ? '<span class="pill ok">Monitored</span>' : '<span class="pill">Unmonitored</span>';
+          const diskPill = sn.existsOnDisk ? '<span class="pill info">On Disk</span>' : '<span class="pill">No Folder</span>';
+          html += `<tr>
+            <td><input type="checkbox" class="chk-rm-season" value="${sn.seasonNumber}"></td>
+            <td><strong>${esc(sn.label)}</strong></td>
+            <td>${sn.episodeFileCount} / ${sn.totalEpisodeCount || sn.episodeFileCount}</td>
+            <td>${fmtBytes(sn.sizeOnDisk)}</td>
+            <td>${monPill} ${diskPill}</td>
+          </tr>`;
+        }
+        html += "</tbody></table>";
+        $("removeSeriesSeasonsList").innerHTML = html;
+      } catch (err) {
+        $("removeSeriesSeasonsList").innerHTML = `<div class="pill danger">${esc(err.message)}</div>`;
+      }
     }
 
     function renderRoutingPreview(proposals) {
@@ -2621,7 +2992,7 @@
       });
 
       $("btnOpenUpdateCheck").addEventListener("click", () => {
-        $("updateCheckModalResult").innerHTML = `Current Version: <strong id="updateCheckModalVersion">${esc($("versionBadge").textContent || "v1.2.1")}</strong> &mdash; Ready to check.`;
+        $("updateCheckModalResult").innerHTML = `Current Version: <strong id="updateCheckModalVersion">${esc($("versionBadge").textContent || "v1.2.2")}</strong> &mdash; Ready to check.`;
         $("dlgUpdateCheck").showModal();
       });
 
@@ -2689,6 +3060,18 @@
             toast("Reconcile & prune job queued.", "ok");
             refreshJobs();
           } catch (err) { toast(err.message, "err"); }
+          return;
+        }
+        const rmBtn = e.target.closest("[data-remove-unimported]");
+        if (rmBtn) {
+          const u = (state.scan.unimported_series || []).find((x) => x.id === rmBtn.dataset.removeUnimported);
+          if (!u) return;
+          if (!confirm(`Move unimported folder "${u.folder_name}" to Quarantine?`)) return;
+          try {
+            await api("/api/unimported_series/remove", "POST", { id: u.id });
+            toast(`Queued removal of "${u.folder_name}".`, "warn");
+            refreshJobs();
+          } catch (err) { toast(err.message, "err"); }
         }
       });
 
@@ -2734,6 +3117,12 @@
       });
 
       $("intakeContainer").addEventListener("click", async (e) => {
+        const mngBtn = e.target.closest("[data-manage-intake]");
+        if (mngBtn) {
+          const s = (state.scan.stranded || []).find((x) => x.id === mngBtn.dataset.manageIntake);
+          if (s) openIntakeManageModal(s);
+          return;
+        }
         const impBtn = e.target.closest("[data-import-stranded]");
         if (impBtn) {
           const s = (state.scan.stranded || []).find((x) => x.id === impBtn.dataset.importStranded);
@@ -2758,6 +3147,72 @@
           const r = await api("/api/intake/route", "POST", payload);
           toast(r.deferred ? "Locked/seeding: added to persistent Retry Schedule." : "Intake route queued.", r.deferred ? "warn" : "ok");
           refreshJobs();
+        } catch (err) { toast(err.message, "err"); }
+      });
+
+      $("selIntakeManageScope").addEventListener("change", () => syncIntakeManageScopeUi());
+
+      $("btnConfirmIntakeIgnore").addEventListener("click", async () => {
+        const item = state.intakeManageModal.item;
+        if (!item) return;
+        const sc = $("selIntakeManageScope").value;
+        const payload = { id: item.id, scope: sc, series_title: item.clean_title || item.title };
+        if (sc === "season") {
+          payload.season_numbers = Array.from($("intakeManageSeasonsList").querySelectorAll(".chk-intake-season:checked")).map((c) => Math.floor(Number(c.value)));
+          if (!payload.season_numbers.length) { toast("Select at least one season to ignore.", "warn"); return; }
+        } else if (sc === "episode") {
+          payload.episode_keys = Array.from($("intakeManageEpisodesList").querySelectorAll(".chk-intake-ep:checked")).map((c) => c.dataset.epKey).filter(Boolean);
+          if (!payload.episode_keys.length) { toast("Select at least one episode to ignore.", "warn"); return; }
+        }
+        try {
+          const r = await api("/api/intake/ignore", "POST", payload);
+          $("dlgIntakeManage").close();
+          toast(`Added ${r.added || 1} intake ignore rule(s).`, "ok");
+          refreshScanResults();
+        } catch (err) { toast(err.message, "err"); }
+      });
+
+      $("btnConfirmIntakeRemove").addEventListener("click", async () => {
+        const item = state.intakeManageModal.item;
+        if (!item) return;
+        const sc = $("selIntakeManageScope").value;
+        let filePaths = [];
+        if (sc === "series") {
+          filePaths = (item.files || []).map((f) => f.path);
+        } else if (sc === "season") {
+          const selSeasons = Array.from($("intakeManageSeasonsList").querySelectorAll(".chk-intake-season:checked")).map((c) => Math.floor(Number(c.value)));
+          if (!selSeasons.length) { toast("Select at least one season to remove.", "warn"); return; }
+          filePaths = (item.files || []).filter((f) => f.ep_meta && f.ep_meta.season !== null && selSeasons.includes(Math.floor(Number(f.ep_meta.season)))).map((f) => f.path);
+        } else {
+          filePaths = Array.from($("intakeManageEpisodesList").querySelectorAll(".chk-intake-ep:checked")).map((c) => c.value);
+        }
+        if (!filePaths.length) { toast("No matching files selected to remove.", "warn"); return; }
+        if (!confirm(`Move ${filePaths.length} stranded intake file(s) from "${item.title}" to Quarantine?`)) return;
+        try {
+          const r = await api("/api/intake/remove", "POST", { id: item.id, file_paths: filePaths });
+          $("dlgIntakeManage").close();
+          toast(`Queued Quarantine removal of ${r.count || filePaths.length} file(s).`, "warn");
+          refreshJobs();
+        } catch (err) { toast(err.message, "err"); }
+      });
+
+      $("ignoredIntakeContainer").addEventListener("click", async (e) => {
+        const btn = e.target.closest("[data-unignore-intake]");
+        if (!btn) return;
+        try {
+          await api("/api/intake/unignore", "POST", { id: btn.dataset.unignoreIntake });
+          toast("Intake ignore rule removed. Run a scan to re-detect the item.", "ok");
+          refreshScanResults();
+        } catch (err) { toast(err.message, "err"); }
+      });
+
+      $("btnClearAllIntakeIgnores").addEventListener("click", async () => {
+        if (!(state.scan.ignored_intake || []).length) { toast("No ignored intake rules to clear.", "warn"); return; }
+        if (!confirm("Clear all ignored stranded intake rules?")) return;
+        try {
+          await api("/api/intake/unignore", "POST", { all: true });
+          toast("Cleared all intake ignore rules.", "ok");
+          refreshScanResults();
         } catch (err) { toast(err.message, "err"); }
       });
 
@@ -2940,6 +3395,11 @@
         }
       });
       $("seriesInventoryContainer").addEventListener("click", async (e) => {
+        const rmBtn = e.target.closest("[data-remove-series-seasons]");
+        if (rmBtn) {
+          openRemoveSeriesSeasonsModal(Math.floor(Number(rmBtn.dataset.removeSeriesSeasons)));
+          return;
+        }
         const btn = e.target.closest("[data-ignore-series]");
         if (!btn) return;
         await api("/api/series_groups/ignore", "POST", {
@@ -2949,6 +3409,38 @@
           path: btn.dataset.seriesPath
         });
         refreshSeriesGroups();
+      });
+
+      $("btnConfirmRemoveSeasons").addEventListener("click", async () => {
+        const sid = state.removeSeriesModal.seriesId;
+        const snums = Array.from($("removeSeriesSeasonsList").querySelectorAll(".chk-rm-season:checked")).map((c) => Math.floor(Number(c.value)));
+        if (!sid || !snums.length) { toast("Select at least one season to remove.", "warn"); return; }
+        if (!confirm(`Quarantine ${snums.length} season(s) from "${state.removeSeriesModal.title}"?`)) return;
+        try {
+          await api("/api/series/remove_seasons", "POST", {
+            series_id: sid,
+            season_numbers: snums,
+            unmonitor_seasons: $("chkUnmonitorRemovedSeasons").checked
+          });
+          $("dlgRemoveSeriesSeasons").close();
+          toast(`Queued removal of ${snums.length} season(s).`, "warn");
+          refreshJobs();
+        } catch (err) { toast(err.message, "err"); }
+      });
+
+      $("btnConfirmRemoveEntireSeries").addEventListener("click", async () => {
+        const sid = state.removeSeriesModal.seriesId;
+        if (!sid) return;
+        if (!confirm(`Quarantine all files and remove "${state.removeSeriesModal.title}" from Sonarr?`)) return;
+        try {
+          await api("/api/series_groups/bulk_delete", "POST", {
+            series_ids: [sid],
+            add_exclusion: $("chkRemoveSeriesExclude").checked
+          });
+          $("dlgRemoveSeriesSeasons").close();
+          toast(`Queued removal of "${state.removeSeriesModal.title}".`, "warn");
+          refreshJobs();
+        } catch (err) { toast(err.message, "err"); }
       });
       $("btnMoveSelectedSeries").addEventListener("click", async () => {
         const sids = Array.from(document.querySelectorAll(".chk-series:checked")).map((c) => Number(c.value));
@@ -3312,7 +3804,7 @@
         } catch (e) { toast(e.message, "err"); }
       });
       $("btnCheckUpdate").addEventListener("click", () => {
-        $("updateCheckModalResult").innerHTML = `Current Version: <strong id="updateCheckModalVersion">${esc($("versionBadge").textContent || "v1.2.1")}</strong> &mdash; Ready to check.`;
+        $("updateCheckModalResult").innerHTML = `Current Version: <strong id="updateCheckModalVersion">${esc($("versionBadge").textContent || "v1.2.2")}</strong> &mdash; Ready to check.`;
         $("dlgUpdateCheck").showModal();
       });
 
